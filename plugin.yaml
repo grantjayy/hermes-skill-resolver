@@ -1,0 +1,6 @@
+name: hermes-skill-resolver
+version: 1.0.0
+description: Ranks skills against each turn and recommends the relevant ones, with the skill_query tool
+python_dependencies:
+  - httpx==0.28.1
+  - numpy>=2.3.5,<3
