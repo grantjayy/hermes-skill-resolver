@@ -3,18 +3,18 @@
 # The export omits the host's `dev` and `test` groups. These pins match the test host lock.
 debugpy==1.8.22
 pytest==9.1.1
-pytest-asyncio==1.4.0
+pytest-asyncio==1.5.0
 mcp==2.3.0
-httpx2==2.15.1
-starlette==1.9.0
+httpx2==2.18.1
+starlette==1.10.0
 ty==0.0.89
 ruff==0.15.22
 setuptools==83.0.0
-distlib==0.4.4; sys_platform == 'win32'
+distlib==0.4.5; sys_platform == 'win32'
 anthropic==0.125.0
 # Packages those groups pull in that the export omits; versions from the host uv.lock.
 docstring-parser==0.18.0
 iniconfig==2.3.1
 pluggy==1.7.0
 # ../requirements.txt declares numpy as a range; the gate uses the host uv.lock version.
-numpy==2.5.4
+numpy==2.5.5

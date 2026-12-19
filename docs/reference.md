@@ -148,7 +148,7 @@ A turn logs one `skill_recommendation` line. Its fields are `exact=`, `semantic=
 
 ## Run the tests
 
-The suites fake Voyage and TypeSafe and contact neither. Use a [Hermes Agent Oren](https://github.com/grantjayy/hermes-agent-oren) checkout at `b4035a9d9363c0bce51d123ded8b8aa6bb75ce4f` to match the test-only pins. Use an installed Hermes tool store that contains Python and uv.
+The suites fake Voyage and TypeSafe and contact neither. Use a [Hermes Agent Oren](https://github.com/grantjayy/hermes-agent-oren) checkout at `2f4b211a8d8865353bce4f5e3d60f965a0e3fc69` to match the test-only pins. Use an installed Hermes tool store that contains Python and uv.
 
 Set `HOST`, `PLUGIN` and `WORK` to absolute paths. `HOST` holds the host checkout and `PLUGIN` holds this repository. Choose a new `WORK` outside live Hermes storage. Set `TOOLS` to the Hermes tool store, such as `$HOME/.hermes/tools`. The recipe only reads that store.
 
