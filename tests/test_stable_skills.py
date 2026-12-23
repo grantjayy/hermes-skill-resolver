@@ -106,6 +106,8 @@ class StableSkillGuardTests(unittest.TestCase):
         result = self.call([self.edit("coding-loop")], review=True)
         self.assertIn("stable skill(s) coding-loop", json.dumps(result))
         self.assertIn("Original coding loop body.", self.body("coding-loop"))
+        # Sending the refused lesson to a neighbouring skill grows that skill instead.
+        self.assertIn("Do not save the lesson in another skill", json.dumps(result))
 
     def test_batch_naming_a_stable_skill_is_refused_as_a_whole(self) -> None:
         self.review_reads("deploy-notes", "coding-loop")
