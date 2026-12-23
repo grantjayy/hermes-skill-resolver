@@ -1390,8 +1390,8 @@ def _register_stable_guard(ctx: PluginContext) -> None:
             return None
         return {"action": "block", "message": (
             f"Refusing background review write to stable skill(s) {', '.join(protected)}: these skills "
-            "change only when the user asks. Put the lesson in a related non-stable skill, or say "
-            "'Nothing to save.'")}
+            "change only when the user asks. Do not save the lesson in another skill instead. If "
+            "nothing else qualifies, say 'Nothing to save.'")}
 
     ctx.register_hook("pre_tool_call", protect_stable_skills)
 
