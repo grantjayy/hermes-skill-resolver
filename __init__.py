@@ -798,19 +798,16 @@ _SENDER_TAG_RE = re.compile(r"^\[[^\n]*?\] ")
 
 
 # Hermes puts a skill's whole text in front of the task when a session or a card preloads it, a
-# channel auto-loads it or someone invokes it. Each copy opens with a note that names the skill; a
-# bundle lists its names once. The gateway then wraps the message like any other: the sender's
-# ``[name] `` in a shared session, and channel backfill before ``[New message]``.
+# channel auto-loads it or someone invokes it. The gateway then wraps the message like any other:
+# the sender's ``[name] `` in a shared session, and channel backfill before ``[New message]``.
 _CARRIED_PREFIX = "[IMPORTANT: The "
-_PRELOADED_PREFIX = "[IMPORTANT: The user launched this CLI session with the "
 _CARRIED_START_RE = re.compile(r"(?:\A|\[New message\]\n)(?:\[[^\n]*?\] )??(?=\[IMPORTANT: The )")
+# One header per skill, where Hermes' own reader names only the first (a scheduled job with several
+# skills) or none (a preloaded one).
 _CARRIED_RE = re.compile(
-    r'^\[IMPORTANT: The (?:user launched this CLI session with the |user has invoked the )?"([^"\n]+)" skill\b(?! bundle)',
+    r'^\[IMPORTANT: The user (?:launched this CLI session with|has invoked) the "([^"\n]+)" skill'
+    r"(?: preloaded\.|, [^\n]*The full skill content is loaded below\.\])",
     re.MULTILINE,
-)
-# The header line, a blank line, an optional ``Bundle:`` line, then the names.
-_BUNDLE_RE = re.compile(
-    r"\[IMPORTANT: The user has invoked the [^\n]* skill bundle, [^\n]*\n(?:[^\n]*\n){1,2}?Skills loaded: ([^\n]+)"
 )
 
 
@@ -821,22 +818,38 @@ def _typed_text(user_message: str) -> tuple[str, list[str]]:
     text = user_message
     carried: list[str] = []
     while _CARRIED_PREFIX in text and (start := _CARRIED_START_RE.search(text)) is not None:
+        from agent.skill_commands import extract_user_instruction_from_skill_message, skills_loaded_by_scaffold
+
         text = text[start.end():]
-        bundle = _BUNDLE_RE.match(text)
-        names = bundle.group(1).split(", ") if bundle else _CARRIED_RE.findall(text)
+        names = [*skills_loaded_by_scaffold(text), *_CARRIED_RE.findall(text)]
         if not names:
             break  # another kind of note
         carried += names
-        from session_rules import turns
-
-        if not text.startswith(_PRELOADED_PREFIX):
-            text = turns.extract_user_instruction_from_skill_message(text) or ""
-        elif turns._SKILL_DIR_NOTE_END in text:
-            # The host's reader of this layout is private: a preloaded skill ends like an auto-loaded one.
-            text = turns._auto_load_typed_text(text)
-        else:
-            break  # a skill without a directory has no footer, so its end cannot be found
+        rest = extract_user_instruction_from_skill_message(text)
+        if rest == text:
+            rest = _after_skill_text(text)
+        if rest == text:
+            break
+        text = rest or ""
     return _current_message(text), list(dict.fromkeys(carried))
+
+
+def _after_skill_text(text: str) -> str:
+    """What follows the last skill in *text*. Every skill ends in the same footer sentence and up to
+    three optional blocks. A skill without a directory has no footer, so its end cannot be found
+    and *text* comes back whole."""
+    try:  # Hermes after upstream db4d50b9e7 keeps the shared message rules in session_rules.turns
+        from session_rules import turns as rules
+    except ImportError:  # older Hermes cores
+        from agent import skill_commands as rules
+
+    _skills, footer, tail = text.rpartition(rules._SKILL_DIR_NOTE_END)
+    if not footer:
+        return text
+    tail = tail.lstrip()
+    while (end := next((end for start, end in rules._TRAILING_BLOCK_ENDS if tail.startswith(start)), None)) is not None:
+        tail = tail.partition(end)[2].lstrip()
+    return tail
 
 
 def _previous_assistant_message(history: object, session_id: str) -> str:

@@ -131,7 +131,7 @@ An exact hit is a skill whose declared trigger or bare name occurs in the messag
 
 Anti-triggers are phrases in skill frontmatter: `metadata.hermes.anti_triggers` (or `anti-triggers`), else a top-level `anti_triggers` or `anti-triggers`, as a list or a single string. A skill is dropped when any phrase, lowercased and stripped, is a substring of the lowercased message. `skill_query` matches its `query` argument.
 
-A skill counts as loaded when the history holds a `skill_view` result with `success: true`, a nonempty `content` and `name`, and no `file` key. Linked-file reads, dedup stubs, failed loads and unparseable results do not count. It also counts when this message or an earlier one carries its whole text: a preloaded skill, a slash invocation, a stacked invocation, a bundle or a channel's auto-loaded skill.
+A skill counts as loaded when the history holds a `skill_view` result with `success: true`, a nonempty `content` and `name`, and no `file` key. Linked-file reads, dedup stubs, failed loads and unparseable results do not count. It also counts when this message or an earlier one carries its whole text: a preloaded skill, a slash invocation, a stacked invocation, a bundle, a channel's auto-loaded skill or the skills of a scheduled job.
 
 ## Previous answers and receipts
 

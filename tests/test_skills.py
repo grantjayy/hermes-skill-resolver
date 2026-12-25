@@ -3952,6 +3952,24 @@ def test_a_message_that_carries_skills_is_ranked_on_its_task(
     assert _recommended(_turn("now build it again", history=history)) == others
 
 
+def test_a_scheduled_job_is_ranked_without_the_skills_attached_to_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scheduler writes one invocation per attached skill, then its own notes and the job."""
+    from cron.scheduler_prompt import _build_job_prompt
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    embeddings, _query = _jev_library(home, monkeypatch)
+    embeddings.nouls.update(alpha=0.99, bravo=0.98)
+    _set_jev(home, enabled=True)
+    message = _build_job_prompt({"id": "job", "prompt": _BUILD_MESSAGE, "skills": ["alpha", "bravo"]})
+    assert message is not None and message.count("BUILD steps.") == 2
+
+    assert _recommended(_turn(message)) == ["foxtrot", "charlie", "delta", "echo"]
+    state = embeddings.jevs[-1]["state"]
+    assert state["already_loaded"] == ["alpha", "bravo"]
+    assert state["message"].endswith(_BUILD_MESSAGE) and "BUILD steps." not in state["message"]
+
+
 @pytest.mark.parametrize("kind", ["auto_loaded", "invoked", "stacked", "bundle"])
 def test_a_message_of_skills_alone_asks_for_no_recommendation(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """``/alpha`` alone names its own skill and no task."""

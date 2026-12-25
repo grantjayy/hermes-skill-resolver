@@ -30,18 +30,23 @@ logger = logging.getLogger(__name__)
 
 
 def redact(text: str) -> str:
-    """*text* as it may leave the process or be stored: the native egress scrub with its URL
-    credentials, which also catches a bare ``Bearer <opaque>`` and fails closed."""
-    from agent.redact import redact_for_egress
+    """*text* as it may leave the process or be stored: the native egress scrub, which also catches a
+    bare ``Bearer <opaque>`` and fails closed, with the credentials in URLs."""
+    from agent.redact import redact_for_egress, redact_sensitive_text
 
-    return redact_for_egress(text, urls=True)
+    try:
+        return redact_for_egress(text, urls=True)
+    except TypeError:  # older Hermes cores leave URLs to the caller
+        return redact_sensitive_text(redact_for_egress(text), force=True, redact_url_credentials=True)
 
 
 def redact_known_values(text: str) -> str:
     """*text* without the secret values the host holds for this profile."""
-    from agent.redact import redact_registered_vault_values, redact_secret_source_values
+    from agent import redact as native
 
-    return redact_secret_source_values(redact_registered_vault_values(text))
+    text = native.redact_registered_vault_values(text)
+    secret_sources = getattr(native, "redact_secret_source_values", None)  # absent in older Hermes cores
+    return secret_sources(text) if secret_sources else text
 
 
 _redact_once = lru_cache(maxsize=8192)(redact)
