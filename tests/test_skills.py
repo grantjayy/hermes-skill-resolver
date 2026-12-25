@@ -3439,14 +3439,18 @@ def _set_jev(home: Path, **settings: object) -> None:
 _JEV_SKILLS = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
 
 
-def _jev_library(home: Path, monkeypatch: pytest.MonkeyPatch):
+def _jev_library(home: Path, monkeypatch: pytest.MonkeyPatch, **folders: str):
     """Six skills a build query matches; charlie only through a reference file. Rerank is on at its
-    default floor (0.5). Jev is off until a test enables it, then at its default floor (0.6)."""
+    default floor (0.5). Jev is off until a test enables it, then at its default floor (0.6).
+    *folders* moves a skill to another folder below the skill root."""
     for name in _JEV_SKILLS:
         if name == "charlie":
             _write_skill(home, name, "Overview.\n", {"references/deep.md": "BUILD charlie deep notes\n"})
         else:
             _write_skill(home, name, "BUILD steps.\n")
+    for name, folder in folders.items():
+        (home / "skills" / folder).parent.mkdir(parents=True, exist_ok=True)
+        (home / "skills" / name).rename(home / "skills" / folder)
     embeddings, query = _ready(home, monkeypatch, refresh=_QUIET_REFRESH)
     _first_recommendation(_BUILD_MESSAGE, "alpha")
     embeddings.relevance.update({
@@ -3958,21 +3962,27 @@ def test_a_message_that_carries_skills_is_ranked_on_its_task(
     assert _recommended(_turn("now build it again", history=history)) == others
 
 
-@pytest.mark.parametrize("attached", [["alpha", "bravo"], ["release"], ["alpha", "missing-skill", "bravo"]])
+@pytest.mark.parametrize(
+    "attached",
+    [["alpha", "bravo"], ["release"], ["alpha", "missing-skill", "bravo"], ["ops/alpha", "bravo"], ["<home>/skills/ops/alpha", "bravo"]],
+)
 def test_a_scheduled_job_is_ranked_without_the_skills_attached_to_it(
     attached: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The scheduler writes a notice about skills it could not find, one block per attached skill or
-    saved bundle, then its own notes and the job."""
+    saved bundle, then its own notes and the job. A block names a skill the way the job does: by its
+    name or its folder."""
+    from cron.jobs import _normalize_skill_list
     from cron.scheduler_prompt import _build_job_prompt
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
-    embeddings, _query = _jev_library(home, monkeypatch)
+    attached = [entry.replace("<home>", str(home)) for entry in attached]
+    embeddings, _query = _jev_library(home, monkeypatch, alpha="ops/alpha")
     embeddings.nouls.update(alpha=0.99, bravo=0.98)
     _set_jev(home, enabled=True)
     _save_bundle(home)
-    message = _build_job_prompt({"id": "job", "prompt": _BUILD_MESSAGE, "skills": attached})
+    message = _build_job_prompt({"id": "job", "prompt": _BUILD_MESSAGE, "skills": _normalize_skill_list(skills=attached)})
     assert message is not None and message.count("BUILD steps.") == 2
 
     assert _recommended(_turn(message)) == ["foxtrot", "charlie", "delta", "echo"]

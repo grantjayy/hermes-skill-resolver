@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 import contextvars
@@ -261,6 +261,9 @@ _DISCOVERY_LOCK = threading.Lock()
 _SCAN_LOCK = _process_scan_lock()
 
 
+_DISCOVERY_VERSION = 2  # of the saved file: another version is discarded and discovered again
+
+
 def _saved_sequence(value: object, length: int | None = None) -> list:
     if not isinstance(value, list) or (length is not None and len(value) != length):
         raise ValueError("Invalid discovery sequence")
@@ -305,7 +308,7 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
         digest = payload.pop("digest")
         if not isinstance(digest, str) or digest != _discovery_digest(payload):
             raise ValueError("Invalid discovery digest")
-        if type(payload["version"]) is not int or payload["version"] != 1:
+        if type(payload["version"]) is not int or payload["version"] != _DISCOVERY_VERSION:
             raise ValueError("Invalid discovery version")
         raw_key = _saved_sequence(payload["key"], 5)
         plugins = []
@@ -334,9 +337,9 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
         candidates = []
         identifiers: set[str] = set()
         for item in _saved_sequence(payload["candidates"]):
-            if not isinstance(item, dict) or set(item) != {"name", "description", "triggers", "documents", "anti_triggers", "category"}:
+            if not isinstance(item, dict) or set(item) != {"name", "description", "triggers", "documents", "anti_triggers", "category", "directory"}:
                 raise ValueError("Invalid discovery candidate")
-            if not all(isinstance(item[field], str) for field in ("name", "description", "category")):
+            if not all(isinstance(item[field], str) for field in ("name", "description", "category", "directory")):
                 raise ValueError("Invalid discovery candidate text")
             if not item["name"] or item["name"] in identifiers:
                 raise ValueError("Invalid discovery candidate identity")
@@ -356,7 +359,8 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
             if "" not in paths:
                 raise ValueError("Missing discovery main document")
             candidates.append(SkillCandidate(item["name"], item["description"], _saved_strings(item["triggers"]),
-                                             tuple(documents), _saved_strings(item["anti_triggers"]), item["category"]))
+                                             tuple(documents), _saved_strings(item["anti_triggers"]), item["category"],
+                                             item["directory"]))
         return key, tuple(manifest), tuple(recorded), tuple(candidates)
     except FileNotFoundError:
         return None
@@ -486,7 +490,7 @@ def _candidates() -> tuple[SkillCandidate, ...]:
             try:
                 from utils import atomic_json_write
                 path.parent.mkdir(parents=True, exist_ok=True)
-                payload = {"version": 1, "key": key, "manifest": manifest,
+                payload = {"version": _DISCOVERY_VERSION, "key": key, "manifest": manifest,
                            "recorded": before, "candidates": [asdict(item) for item in result]}
                 atomic_json_write(path, {**payload, "digest": _discovery_digest(payload)})
             except Exception as error:
@@ -672,6 +676,7 @@ def _discover_candidates() -> tuple[SkillCandidate, ...]:
                 name, description, tuple(triggers), tuple(parsed),
                 _anti_trigger_phrases(name, frontmatter),
                 row.get("category") if isinstance(row.get("category"), str) else "",
+                str(files[name].parent),
             )
         )
     return tuple(result)
@@ -853,6 +858,24 @@ def _typed_text(user_message: str) -> tuple[str, list[str]]:
     if carried:
         text = _RUNTIME_NOTE_RE.sub("", text.replace(_INVOCATION_LABEL, ""))
     return _current_message(text), [name for name in dict.fromkeys(carried) if name]
+
+
+def _catalog_names(snapshot: _Snapshot, loaded: Iterable[str]) -> list[str]:
+    """*loaded* by the names the library lists. A scheduled job can attach a skill by its folder,
+    absolute or below a skill root, and its message then names that. An entry that fits no skill,
+    or several, stays as it is."""
+    names: dict[str, None] = {}
+    for entry in loaded:
+        if entry not in snapshot.descriptions and (folder := entry.strip("/")):
+            real = os.path.realpath(entry) if entry.startswith("/") else None
+            found = [
+                item.name for item in snapshot.candidates
+                if item.directory.endswith(f"/{folder}") or (real and real == os.path.realpath(item.directory))
+            ]
+            if len(found) == 1:
+                entry = found[0]
+        names[entry] = None
+    return list(names)
 
 
 def _previous_assistant_message(history: object, session_id: str) -> str:
@@ -1658,6 +1681,7 @@ def register(ctx: PluginContext) -> None:
         hits = _exact_hits(snapshot.triggers, typed)
         if idle and not hits:
             return None  # the bracketed start was a name, not a label that asks for a skill
+        carried = _catalog_names(snapshot, carried)
         # What the human typed is redacted like the previous answer before any provider sees it.
         message = redact(human if approval else typed)
         min_score, top_k = _scoring(ctx)
@@ -1709,7 +1733,7 @@ def register(ctx: PluginContext) -> None:
             # A key added after startup ranks by text once the worker has indexed the library.
             key, retrieve = _retriever(snapshot, counted)
             anti = _anti_triggered(snapshot.anti_triggers, typed)
-            loaded = (_loaded_skills(conversation_history) | set(carried)) & snapshot.descriptions.keys()
+            loaded = {*_catalog_names(snapshot, _loaded_skills(conversation_history)), *carried} & snapshot.descriptions.keys()
             excluded: dict[str, _Stage] = {**dict.fromkeys(loaded, "loaded"), **dict.fromkeys(anti, "anti")}
             choice = _choose(
                 snapshot, retrieve, key, message, excluded, hits, min_score, top_k, rerank, jev,

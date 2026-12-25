@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from array import array
 from functools import lru_cache
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -87,6 +88,7 @@ class SkillCandidate:
     # Built at discovery, never on a turn: anti-trigger phrases already lowercased and stripped.
     anti_triggers: tuple[str, ...] = ()
     category: str = ""  # the native listing's category; shown on recommendations only
+    directory: str = ""  # the folder that holds its SKILL.md
 
 
 @dataclass(frozen=True)
@@ -126,12 +128,14 @@ _MODEL_LIMITS = {"voyage-4-large": ModelLimits(input_tokens=32_000, request_toke
 
 @dataclass(frozen=True)
 class _IndexUnit:
-    """One indexed row: a single chunk of one document, under its owning skill."""
+    """One indexed row: a single chunk of one document, under its owning skill. *identity* is the
+    digest of *text*, so a vector is only ever kept or shared for the exact text it stands for."""
 
     name: str
     document: SkillDocument
     chunk: int
     text: str
+    identity: str
 
 
 def _token_bound(text: str) -> int:
@@ -166,6 +170,30 @@ def _character_start(data: bytes, index: int) -> int:
     return index
 
 
+_CUT_CONTEXT = 500
+_CUT_REACH = 4_000
+
+
+def _clean_cut(data: bytes, start: int, end: int) -> int:
+    """*end*, or the last line end or space shortly before it, where no credential lies across the
+    cut. Each piece is redacted on its own, so half a credential on either side would pass."""
+
+    def clean(cut: int) -> bool:
+        before = data[max(start, cut - _CUT_CONTEXT):cut].decode("utf-8", "ignore")
+        after = data[cut:cut + _CUT_CONTEXT].decode("utf-8", "ignore")
+        whole = redact(before + after)
+        return whole == before + after or whole == redact(before) + redact(after)
+
+    if clean(end):
+        return end
+    for separator in (b"\n", b" "):
+        cut = end
+        while (cut := data.rfind(separator, max(start, end - _CUT_REACH), cut - 1) + 1) > start:
+            if clean(cut):
+                return cut
+    return end
+
+
 def _chunks(text: str, limit: int) -> list[str]:
     """Ordered pieces of *text*, each within *limit* as measured by :func:`_token_bound`.
 
@@ -191,6 +219,8 @@ def _chunks(text: str, limit: int) -> list[str]:
                 )
             end = shrunk
             width = _token_bound(data[start:end].decode("utf-8"))
+        if end < len(data):
+            end = _clean_cut(data, start, end)
         pieces.append(data[start:end].decode("utf-8"))
         start = end
     return pieces
@@ -625,18 +655,40 @@ def _index_state(path: Path) -> tuple | None:
     return (identity, id(reader[1]), version)
 
 
+# (start, end, identity) of each chunk of a document, by the document's own identity: cutting
+# measures and scrubs, and a refresh changes one document of thousands.
+_Pieces = tuple[tuple[int, int, str], ...]
+_PIECES: dict[tuple[str, int], _Pieces] = {}
+
+
+def _pieces(document: SkillDocument, limit: int) -> _Pieces:
+    chunks = _chunks(document.text, limit)
+    if len(chunks) == 1:
+        return ((0, len(document.text), document.identity),)
+    ends = list(itertools.accumulate(map(len, chunks)))
+    return tuple(
+        (end - len(chunk), end, hashlib.sha256(chunk.encode("utf-8")).hexdigest()) for chunk, end in zip(chunks, ends)
+    )
+
+
 def _units_for(candidates: Sequence[SkillCandidate], limit: int) -> tuple[list, tuple]:
     """Index units and their key tuple, computed once per immutable candidate tuple."""
+    global _PIECES
     cached = _UNITS.get(id(candidates))
     if cached is not None and cached[0] is candidates and cached[1] == limit:
         return cached[2], cached[3]
-    units = [
-        _IndexUnit(candidate.name, document, index, chunk)
-        for candidate in candidates
-        for document in candidate.documents
-        for index, chunk in enumerate(_chunks(document.text, limit))
-    ]
-    keys = tuple((u.name, u.document.path, u.chunk, u.document.identity) for u in units)
+    known, live = _PIECES, {}
+    units = []
+    for candidate in candidates:
+        for document in candidate.documents:
+            key = (document.identity, limit)
+            live[key] = known.get(key) or _pieces(document, limit)
+            units += [
+                _IndexUnit(candidate.name, document, index, document.text[start:end], identity)
+                for index, (start, end, identity) in enumerate(live[key])
+            ]
+    _PIECES = live
+    keys = tuple((u.name, u.document.path, u.chunk, u.identity) for u in units)
     _UNITS.clear()  # one live candidate generation per process is enough
     _UNITS[id(candidates)] = (candidates, limit, units, keys)
     return units, keys
@@ -1005,7 +1057,7 @@ def _plan(current: Mapping[tuple, tuple], units: Sequence[_IndexUnit], model: st
     stale = sorted(set(current) - eligible)
     changed = [
         unit for unit in units
-        if current.get((unit.name, unit.document.path, unit.chunk)) != (unit.document.identity, model)
+        if current.get((unit.name, unit.document.path, unit.chunk)) != (unit.identity, model)
     ]
     return stale, changed
 
@@ -1022,26 +1074,6 @@ def _current_rows(connection: sqlite3.Connection) -> dict[tuple, tuple]:
         if "no such table" in str(exc):
             return {}
         raise
-
-
-def _redacted_units(
-    wanted: Sequence[_IndexUnit], units: Sequence[_IndexUnit], limits: ModelLimits,
-) -> list[_IndexUnit]:
-    """*wanted* as the provider may see them. A document is redacted whole and then cut, so that a
-    credential across a cut is gone from both sides. Its cuts can move by the length of a mask;
-    the stored identity stays that of the text on disk."""
-    chunks: dict[tuple[str, str], list[str]] = {}
-    for unit in units:
-        chunks.setdefault((unit.name, unit.document.path), []).append(unit.text)
-    outgoing: dict[tuple[str, str], list[str]] = {}
-    for unit in wanted:
-        key = (unit.name, unit.document.path)
-        if key not in outgoing:
-            outgoing[key] = _chunks(redact("".join(chunks[key])), limits.input_tokens)
-    return [
-        replace(unit, text=pieces[min(unit.chunk, len(pieces) - 1)])
-        for unit in wanted for pieces in (outgoing[(unit.name, unit.document.path)],)
-    ]
 
 
 def _sync_index(
@@ -1077,7 +1109,9 @@ def _sync_index(
         with _shared_embedding_lock(shared):
             have.update(_shared_get(shared, [keys[id(unit)] for unit in missing]))
             missing = [unit for unit in missing if keys[id(unit)] not in have]
-            outgoing = _redacted_units(missing, units, limits)
+            # A mask can be a few bytes longer than what it hides. The limits count bytes, several
+            # for each token of ordinary text, so such an input still fits.
+            outgoing = [replace(unit, text=redact(unit.text)) for unit in missing]
             keys = {id(sent): keys[id(unit)] for unit, sent in zip(missing, outgoing, strict=True)}
             for batch in _batches(outgoing, limits):
                 vectors = embed(
@@ -1113,7 +1147,7 @@ def _sync_index(
             raw = have.get(_shared_key(config.model, unit.text))
             if raw is None:
                 raise _Obsolete("a changed chunk has no vector yet")
-            rows.append((unit.name, unit.document.path, unit.chunk, unit.document.identity, config.model, raw))
+            rows.append((unit.name, unit.document.path, unit.chunk, unit.identity, config.model, raw))
         connection.executemany(
             "DELETE FROM document_embeddings WHERE name = ? AND document = ? AND chunk = ?", stale,
         )
@@ -1143,7 +1177,7 @@ def seed_shared(path: Path, units: Sequence[_IndexUnit], model: str) -> int:
                 (model,),
             ):
                 unit = by_key.get((name, document, chunk))
-                if unit is not None and unit.document.identity == identity:
+                if unit is not None and unit.identity == identity:
                     key = _shared_key(model, unit.text)
                     if key not in known:
                         wanted[key] = raw

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 import stat
@@ -481,20 +483,55 @@ class LibraryCredentialTests(unittest.TestCase):
             head = ("word " * (size // 5))[:-8] + " Bearer "
             with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
                 wire = Wire()
-                with provider_boundary(wire):
-                    profile = Profile(Path(directory), "long", (Skill("alpha", "Alpha handles email.", "Email notes."),), settings())
-                    references = profile.home / "skills" / "alpha" / "references"
-                    references.mkdir()
-                    (references / "notes.md").write_text(f"{head}{OPAQUE} email notes.")
-                    try:
-                        profile.start()
-                    finally:
-                        stop_plugins()
-
+                with provider_boundary(wire), self.long_document(Path(directory), f"{head}{OPAQUE} email notes."):
+                    pass
                 sent = [text for batch in wire.embeddings for text in batch]
                 self.assertTrue(all(len(text) <= 32_000 for text in sent))
                 self.assertTrue(any(text.endswith(" email notes.") for text in sent))
                 self.assertNotIn(OPAQUE, wire.bodies())
+
+    def test_an_edit_behind_a_masked_credential_replaces_the_old_text_in_the_index(self) -> None:
+        # The mask is shorter than the credential, so what follows sits elsewhere in the text that
+        # is sent than in the file. The vector of an input must still stand for its own part.
+        head = (f"Bearer {OPAQUE}\n" + "word " * 6_400)[:31_999] + "\n"
+        for keep_index in (True, False):
+            with self.subTest(keep_index=keep_index), tempfile.TemporaryDirectory() as directory:
+                wire = Wire()
+                with provider_boundary(wire), self.long_document(Path(directory), f"{head}weather notes.") as profile:
+                    self.assertEqual(recommended(profile.turn("check the weather")), ["alpha"])
+                    self.assertEqual(recommended(profile.turn("check the deploy")), [])
+                    document = profile.home / "skills" / "alpha" / "references" / "notes.md"
+                    document.write_text(f"{head}deploy notes.")
+                    if not keep_index:
+                        (profile.home / "cache" / "skills" / "semantic_index.sqlite").unlink()
+                    with profile.active():
+                        self.assertEqual(profile.worker().tick(), "refreshed")
+                    self.assertEqual(recommended(profile.turn("check the weather")), [])
+                    self.assertEqual(recommended(profile.turn("check the deploy")), ["alpha"])
+                self.assertNotIn(OPAQUE, wire.bodies())
+
+    def test_a_mask_longer_than_its_credential_costs_no_text(self) -> None:
+        text = ("https://a:b@example.com/\n" * 10 + "word " * 6_400)[:31_992] + " deploy\n"
+        with tempfile.TemporaryDirectory() as directory:
+            wire = Wire()
+            with provider_boundary(wire), self.long_document(Path(directory), text) as profile:
+                self.assertEqual(recommended(profile.turn("check the deploy")), ["alpha"])
+            self.assertIn("https://***:***@example.com/", wire.bodies())
+            self.assertNotIn("a:b@", wire.bodies())
+
+    @contextmanager
+    def long_document(self, root: Path, text: str) -> Iterator[Profile]:
+        """A started profile that ranks by the embedding alone, with *text* as a reference of alpha."""
+        embedding_only = settings(rerank={"enabled": False}, jev={"enabled": False})
+        profile = Profile(root, "long", (Skill("alpha", "Alpha keeps notes.", "Alpha notes."),), embedding_only)
+        references = profile.home / "skills" / "alpha" / "references"
+        references.mkdir()
+        (references / "notes.md").write_text(text)
+        try:
+            profile.start()
+            yield profile
+        finally:
+            stop_plugins()
 
     def check(self, root: Path, skills: tuple[Skill, ...], keys: str) -> None:
         wire = Wire()

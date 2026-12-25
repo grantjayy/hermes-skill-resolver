@@ -48,9 +48,9 @@ Supported reference formats are `.md` and `.json` under `references/`, walked re
 
 Each skill contributes one document for its record (name, description, triggers and full body) and one document per reference file. A document over the model's per-input token limit is split into ordered chunks that rejoin to the exact original text. A skill scores as its best chunk.
 
-Per-document identities invalidate the index after body edits, reference edits, additions and deletions. A removed document has its rows deleted.
+Every chunk has its own identity, the digest of its text on disk. A vector is stored and shared under that identity, so an edit renews exactly the chunks it touches. A removed document has its rows deleted.
 
-Embedding requests respect the published Voyage limits for `voyage-4-large`: at most 1000 inputs and 120K tokens per request, and at most 32K tokens per input. Requests carry `truncation: false`, so an over-long input is an error, not a silently shortened prefix. A query over the per-input limit is embedded as its longest leading prefix within the limit.
+Embedding requests respect the published Voyage limits for `voyage-4-large`: at most 1000 inputs and 120K tokens per request, and at most 32K tokens per input. Requests carry `truncation: false`, so an over-long input is an error, not a silently shortened prefix. The limits are applied before redaction. A mask can add a few bytes, far less than the distance between the byte bound and the real token count. A query over the per-input limit is embedded as its longest leading prefix within the limit.
 
 Token counts come from the model's published tokenizer. `voyageai/voyage-4-large` at revision `bb931c2635a93efe400c24741363d8ff61d7bb32` is a Qwen2 ByteLevel BPE. It normalizes to NFC, covers all 256 byte symbols, has no unknown token and adds no BOS or EOS token. So it emits at most one token per NFC byte. The bound is the UTF-8 length of the NFC normalization. Raw UTF-8 length is not a bound, because NFC expands some code points. No `input_type` is sent, so Voyage adds no wrapper prompt.
 
@@ -137,7 +137,7 @@ A skill counts as loaded when the history holds a `skill_view` result with `succ
 
 Turns send the latest visible assistant response before the current human message. The selector skips tool-call messages, reasoning, internal notices and messages from another session. An approval inherits the proposed action. A rejection or a change of topic does not. `skill_query` never reads conversation history. The plugin does not use the host's rewritten `retrieval_query`: the previous answer and the message found more of the right skills, so a lookup does not have to wait for the rewrite.
 
-Credentials are redacted before any text leaves the process: the message, the previous answer, and the names, descriptions, triggers, paths and text of skills. A document is redacted whole before the index cuts it into inputs. Matching and the index identities use the original text.
+Credentials are redacted before any text leaves the process: the message, the previous answer, and the names, descriptions, triggers, paths and text of skills. Each input of the index is redacted on its own, so a long document is cut only where no credential lies across the cut. Matching and the index identities use the original text.
 
 Each turn writes a receipt to a private directory under `cache/scratch/skill-recommendation-*`, on a thread beside the turn. It is redacted as a whole. It records each skill's scores and final stage, the check and rerank requests and responses, the status, timing and usage of each sweep request, model names and floors. The writer refuses unsafe symlink paths. Routine logs carry no message bodies or credentials.
 
