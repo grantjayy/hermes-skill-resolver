@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 import contextvars
@@ -261,9 +261,6 @@ _DISCOVERY_LOCK = threading.Lock()
 _SCAN_LOCK = _process_scan_lock()
 
 
-_DISCOVERY_VERSION = 2  # of the saved file: another version is discarded and discovered again
-
-
 def _saved_sequence(value: object, length: int | None = None) -> list:
     if not isinstance(value, list) or (length is not None and len(value) != length):
         raise ValueError("Invalid discovery sequence")
@@ -308,7 +305,7 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
         digest = payload.pop("digest")
         if not isinstance(digest, str) or digest != _discovery_digest(payload):
             raise ValueError("Invalid discovery digest")
-        if type(payload["version"]) is not int or payload["version"] != _DISCOVERY_VERSION:
+        if type(payload["version"]) is not int or payload["version"] != 1:
             raise ValueError("Invalid discovery version")
         raw_key = _saved_sequence(payload["key"], 5)
         plugins = []
@@ -337,9 +334,9 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
         candidates = []
         identifiers: set[str] = set()
         for item in _saved_sequence(payload["candidates"]):
-            if not isinstance(item, dict) or set(item) != {"name", "description", "triggers", "documents", "anti_triggers", "category", "directory"}:
+            if not isinstance(item, dict) or set(item) != {"name", "description", "triggers", "documents", "anti_triggers", "category"}:
                 raise ValueError("Invalid discovery candidate")
-            if not all(isinstance(item[field], str) for field in ("name", "description", "category", "directory")):
+            if not all(isinstance(item[field], str) for field in ("name", "description", "category")):
                 raise ValueError("Invalid discovery candidate text")
             if not item["name"] or item["name"] in identifiers:
                 raise ValueError("Invalid discovery candidate identity")
@@ -359,8 +356,7 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
             if "" not in paths:
                 raise ValueError("Missing discovery main document")
             candidates.append(SkillCandidate(item["name"], item["description"], _saved_strings(item["triggers"]),
-                                             tuple(documents), _saved_strings(item["anti_triggers"]), item["category"],
-                                             item["directory"]))
+                                             tuple(documents), _saved_strings(item["anti_triggers"]), item["category"]))
         return key, tuple(manifest), tuple(recorded), tuple(candidates)
     except FileNotFoundError:
         return None
@@ -490,7 +486,7 @@ def _candidates() -> tuple[SkillCandidate, ...]:
             try:
                 from utils import atomic_json_write
                 path.parent.mkdir(parents=True, exist_ok=True)
-                payload = {"version": _DISCOVERY_VERSION, "key": key, "manifest": manifest,
+                payload = {"version": 1, "key": key, "manifest": manifest,
                            "recorded": before, "candidates": [asdict(item) for item in result]}
                 atomic_json_write(path, {**payload, "digest": _discovery_digest(payload)})
             except Exception as error:
@@ -676,7 +672,6 @@ def _discover_candidates() -> tuple[SkillCandidate, ...]:
                 name, description, tuple(triggers), tuple(parsed),
                 _anti_trigger_phrases(name, frontmatter),
                 row.get("category") if isinstance(row.get("category"), str) else "",
-                str(files[name].parent),
             )
         )
     return tuple(result)
@@ -829,11 +824,14 @@ _BUNDLE_LABEL = "\nUser instruction: "
 _RUNTIME_NOTE_RE = re.compile(r"\n\n\[Runtime note: .*\Z", re.DOTALL)
 
 
-def _typed_text(user_message: str) -> tuple[str, list[str]]:
+def _typed_text(user_message: str) -> tuple[str, list[tuple[str, ...]]]:
     """(the current message without the skill text Hermes put in it, the skills that text belongs
-    to). The text is "" when the message holds nothing but skills."""
+    to: for each, the name in its note and the one its own text declares, see `_listed_names`).
+    The text is "" when the message holds nothing but skills."""
+    from tools.skills_tool import _parse_frontmatter
+
     kept: list[str] = []
-    carried: list[str] = []
+    carried: list[tuple[str, ...]] = []
     at, label = 0, user_message.rfind(_INVOCATION_LABEL)
     note = _SKILL_NOTE_RE.search(user_message)
     while note is not None:
@@ -843,6 +841,7 @@ def _typed_text(user_message: str) -> tuple[str, list[str]]:
             # The names, the author's instruction and the person's, then the first skill.
             at = following.start() if following else len(user_message)
             kept.append(user_message[note.end():at].partition(_BUNDLE_LABEL)[2])
+            carried += [(name,) for name in note["bundle"].split(", ")]
         else:
             # A scheduled job's skills have no footer: there the next note or the label ends them.
             footer = _SKILL_FOOTER_RE.search(user_message, note.end())
@@ -852,30 +851,20 @@ def _typed_text(user_message: str) -> tuple[str, list[str]]:
                 at = note.start()
                 break  # nothing marks where this skill stops
             at = min(ends)[1]
-        carried += (note["bundle"] or note["invoked"] or note["preloaded"] or note["auto"] or "").split(", ")
+            if given := note["invoked"] or note["preloaded"] or note["auto"]:
+                declared = _parse_frontmatter(user_message[note.end():at].lstrip())[0].get("name")
+                carried.append((given, declared) if isinstance(declared, str) else (given,))
         note = _SKILL_NOTE_RE.search(user_message, at)
     text = "".join([*kept, user_message[at:]])
     if carried:
         text = _RUNTIME_NOTE_RE.sub("", text.replace(_INVOCATION_LABEL, ""))
-    return _current_message(text), [name for name in dict.fromkeys(carried) if name]
+    return _current_message(text), carried
 
 
-def _catalog_names(snapshot: _Snapshot, loaded: Iterable[str]) -> list[str]:
-    """*loaded* by the names the library lists. A scheduled job can attach a skill by its folder,
-    absolute or below a skill root, and its message then names that. An entry that fits no skill,
-    or several, stays as it is."""
-    names: dict[str, None] = {}
-    for entry in loaded:
-        if entry not in snapshot.descriptions and (folder := entry.strip("/")):
-            real = os.path.realpath(entry) if entry.startswith("/") else None
-            found = [
-                item.name for item in snapshot.candidates
-                if item.directory.endswith(f"/{folder}") or (real and real == os.path.realpath(item.directory))
-            ]
-            if len(found) == 1:
-                entry = found[0]
-        names[entry] = None
-    return list(names)
+def _listed_names(carried: Iterable[tuple[str, ...]], listed: Container[str]) -> list[str]:
+    """One name per carried skill: the first of its names that the library lists, else the one in
+    its note. A scheduled job can attach a skill by its folder, and the note then gives that."""
+    return list(dict.fromkeys(next((name for name in names if name in listed), names[0]) for names in carried))
 
 
 def _previous_assistant_message(history: object, session_id: str) -> str:
@@ -1006,12 +995,12 @@ def _anti_triggered(index: _AntiTriggers, text: str) -> set[str]:
     return {name for name, phrases in index if any(phrase in lowered for phrase in phrases)}
 
 
-def _loaded_skills(history: object) -> set[str]:
-    """Skills whose complete instructions a native ``skill_view`` result already put in this
-    conversation, or an earlier message carried: the loader's JSON with ``success`` true, a
-    nonempty ``content`` and ``name``, and no ``file`` key. A linked-file read carries ``file`` and a repeat-view dedup stub carries
-    ``file`` and no content, so neither counts; persisted, pruned or otherwise non-JSON results are
-    ignored, which leaves the skill recommendable."""
+def _loaded_skills(history: object, listed: Container[str]) -> set[str]:
+    """Skills whose complete instructions this conversation already holds: an earlier message
+    carried them, or a native ``skill_view`` result did (the loader's JSON with ``success`` true, a
+    nonempty ``content`` and ``name``, and no ``file`` key). A linked-file read carries ``file`` and
+    a repeat-view dedup stub carries ``file`` and no content, so neither counts; persisted, pruned
+    or otherwise non-JSON results are ignored, which leaves the skill recommendable."""
     if not isinstance(history, list):
         return set()
     called: dict[str, object] = {}
@@ -1025,7 +1014,7 @@ def _loaded_skills(history: object) -> set[str]:
             if isinstance(function, dict) and isinstance(call.get("id"), str):
                 called[call["id"]] = function.get("name")
         if message.get("role") == "user" and isinstance(message.get("content"), str):
-            loaded.update(_typed_text(message["content"])[1])
+            loaded.update(_listed_names(_typed_text(message["content"])[1], listed))
         if message.get("role") != "tool":
             continue
         call_id = message.get("tool_call_id")
@@ -1643,7 +1632,7 @@ def register(ctx: PluginContext) -> None:
         from agent.memory_provider import is_trivial_prompt
 
         previous = _previous_assistant_message(conversation_history, session_id)
-        typed, carried = _typed_text(user_message)
+        typed, notes = _typed_text(user_message)
         # A bracketed start can be the sender's name or a label the person typed. An approval or an
         # acknowledgement is nothing but its phrase, so only those are read without it.
         human = _SENDER_TAG_RE.sub("", typed, count=1)
@@ -1681,7 +1670,7 @@ def register(ctx: PluginContext) -> None:
         hits = _exact_hits(snapshot.triggers, typed)
         if idle and not hits:
             return None  # the bracketed start was a name, not a label that asks for a skill
-        carried = _catalog_names(snapshot, carried)
+        carried = _listed_names(notes, snapshot.descriptions)
         # What the human typed is redacted like the previous answer before any provider sees it.
         message = redact(human if approval else typed)
         min_score, top_k = _scoring(ctx)
@@ -1733,7 +1722,7 @@ def register(ctx: PluginContext) -> None:
             # A key added after startup ranks by text once the worker has indexed the library.
             key, retrieve = _retriever(snapshot, counted)
             anti = _anti_triggered(snapshot.anti_triggers, typed)
-            loaded = {*_catalog_names(snapshot, _loaded_skills(conversation_history)), *carried} & snapshot.descriptions.keys()
+            loaded = (_loaded_skills(conversation_history, snapshot.descriptions) | set(carried)) & snapshot.descriptions.keys()
             excluded: dict[str, _Stage] = {**dict.fromkeys(loaded, "loaded"), **dict.fromkeys(anti, "anti")}
             choice = _choose(
                 snapshot, retrieve, key, message, excluded, hits, min_score, top_k, rerank, jev,

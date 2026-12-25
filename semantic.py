@@ -88,7 +88,6 @@ class SkillCandidate:
     # Built at discovery, never on a turn: anti-trigger phrases already lowercased and stripped.
     anti_triggers: tuple[str, ...] = ()
     category: str = ""  # the native listing's category; shown on recommendations only
-    directory: str = ""  # the folder that holds its SKILL.md
 
 
 @dataclass(frozen=True)

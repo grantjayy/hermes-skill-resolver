@@ -3964,14 +3964,17 @@ def test_a_message_that_carries_skills_is_ranked_on_its_task(
 
 @pytest.mark.parametrize(
     "attached",
-    [["alpha", "bravo"], ["release"], ["alpha", "missing-skill", "bravo"], ["ops/alpha", "bravo"], ["<home>/skills/ops/alpha", "bravo"]],
+    [
+        ["alpha", "bravo"], ["release"], ["alpha", "missing-skill", "bravo"], ["ops/alpha", "bravo"],
+        ["./ops/alpha", "bravo"], ["ops:alpha", "bravo"], ["<home>/skills/ops/alpha", "bravo"],
+    ],
 )
 def test_a_scheduled_job_is_ranked_without_the_skills_attached_to_it(
     attached: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The scheduler writes a notice about skills it could not find, one block per attached skill or
-    saved bundle, then its own notes and the job. A block names a skill the way the job does: by its
-    name or its folder."""
+    saved bundle, then its own notes and the job. The note of a block names the skill the way the
+    job does, by its name or its folder in any spelling; its text always states the name."""
     from cron.jobs import _normalize_skill_list
     from cron.scheduler_prompt import _build_job_prompt
     from hermes_constants import get_hermes_home
