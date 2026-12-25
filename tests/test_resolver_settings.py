@@ -113,34 +113,65 @@ class ResolverSettingsTests(unittest.TestCase):
         self.assertEqual(recommended(profile.turn("check the email")), ["alpha", "bravo"])
         self.assertEqual(self.wire.embeddings, [["check the email"]])
 
-    def test_without_a_voyage_key_turns_and_skill_query_serve_exact_triggers_with_one_warning(self) -> None:
+    def test_without_a_voyage_key_jev_ranks_the_library_with_one_warning(self) -> None:
         profile = Profile(self.root, "no-voyage", SKILLS, settings())
         self.remove_credential(profile, "VOYAGE_AI_API_KEY")
         profile.start()  # a published snapshot is what lets the gateway admit messages
+        self.wire.nouls.update(alpha=0.9, bravo=0.8, charlie=0.3)
 
-        self.assertEqual(recommended(profile.turn("use forecast-tool for the email")), ["forecast"])
-        self.assertEqual(recommended(profile.turn("check the email")), [])
-        answer = profile.skill_query("forecast-tool for the email")
-        self.assertEqual(
-            (answer["success"], answer["semantic"], answer["semantic_status"]), (True, [], "exact_only"),
-        )
-        self.assertEqual([json_object(row)["name"] for row in json_list(answer["exact"])], ["forecast"])
-        self.assertEqual((self.wire.embeddings, self.wire.reranks, self.wire.jevs), ([], [], []))
+        self.assertEqual(recommended(profile.turn("check the email")), ["alpha", "bravo"])
+        answer = profile.skill_query("email")
+        self.assertEqual((answer["success"], answer["semantic_status"]), (True, "snapshot"))
+        self.assertEqual([json_object(row)["name"] for row in json_list(answer["semantic"])], ["alpha", "bravo"])
+        self.assertEqual((self.wire.embeddings, self.wire.reranks), ([], []))
         self.assertEqual(len(self.warnings.about("VOYAGE_AI_API_KEY")), 1)
         receipt = profile.receipts()[-1]
-        self.assertEqual((receipt["path"], section(receipt, "retrieval")["status"]), ("exact", "skipped"))
+        self.assertEqual((receipt["path"], section(receipt, "retrieval")["status"]), ("jev", "skipped"))
 
-    def test_without_a_voyage_key_and_with_refresh_off_skill_query_still_serves_exact_triggers(self) -> None:
-        profile = Profile(self.root, "no-voyage-frozen", SKILLS, settings(refresh={"enabled": False}))
-        self.remove_credential(profile, "VOYAGE_AI_API_KEY")
-        profile.start()
+    def test_without_either_key_exact_triggers_are_served_with_one_warning_each(self) -> None:
+        # The published snapshot, then the discovery that skill_query runs when refresh is off.
+        for name, refresh in (("no-keys", True), ("no-keys-frozen", False)):
+            with self.subTest(refresh=refresh):
+                self.warnings.messages.clear()
+                profile = Profile(self.root, name, SKILLS, settings(refresh={"enabled": refresh}))
+                self.remove_credential(profile, "VOYAGE_AI_API_KEY")
+                self.remove_credential(profile, "TYPESAFE_AI_JEV_KEY")
+                profile.start()
 
-        self.assertEqual(recommended(profile.turn("use forecast-tool for the email")), ["forecast"])
-        answer = profile.skill_query("forecast-tool for the email")  # refresh off: discovered inline
-        self.assertEqual((answer["success"], answer["semantic_status"]), (True, "exact_only"))
-        self.assertEqual([json_object(row)["name"] for row in json_list(answer["exact"])], ["forecast"])
-        self.assertEqual(self.wire.embeddings, [])
-        self.assertEqual(len(self.warnings.about("VOYAGE_AI_API_KEY")), 1)
+                self.assertEqual(recommended(profile.turn("use forecast-tool for the email")), ["forecast"])
+                self.assertEqual(recommended(profile.turn("check the email")), [])
+                answer = profile.skill_query("forecast-tool for the email")
+                self.assertEqual(
+                    (answer["success"], answer["semantic"], answer["semantic_status"]), (True, [], "exact_only"),
+                )
+                self.assertEqual([json_object(row)["name"] for row in json_list(answer["exact"])], ["forecast"])
+                self.assertEqual(self.wire.bodies(), "[[], [], [], []]")
+                for key in ("VOYAGE_AI_API_KEY", "TYPESAFE_AI_JEV_KEY"):
+                    self.assertEqual(len(self.warnings.about(key)), 1)
+                self.assertEqual(self.warnings.about("skill recommendation failed"), [])
+                self.assertEqual(profile.receipts()[-1]["path"], "exact")
+
+    def test_exact_triggers_survive_a_host_that_can_open_no_connection(self) -> None:
+        # A missing CA bundle fails when a client is built, before any request.
+        def refused(*, timeout: float) -> None:
+            raise FileNotFoundError("fixture CA bundle")
+
+        for name, keyless in (("offline", False), ("offline-keyless", True)):
+            with self.subTest(keyless=keyless):
+                profile = Profile(self.root, name, SKILLS, settings())
+                if keyless:
+                    self.remove_credential(profile, "VOYAGE_AI_API_KEY")
+                    self.remove_credential(profile, "TYPESAFE_AI_JEV_KEY")
+                profile.start()
+                self.warnings.messages.clear()
+                with mock.patch("httpx.Client", refused):
+                    self.assertEqual(recommended(profile.turn("use forecast-tool for the email")), ["forecast"])
+                    answer = profile.skill_query("forecast-tool for the email")
+
+                self.assertEqual([json_object(row)["name"] for row in json_list(answer["exact"])], ["forecast"])
+                self.assertEqual(answer["success"], keyless)
+                self.assertEqual(bool(self.warnings.about("FileNotFoundError")), not keyless)
+                self.assertEqual(profile.receipts()[-1]["path"], "exact")
 
     def test_without_a_jev_key_the_rerank_result_is_served_with_one_warning(self) -> None:
         profile = Profile(self.root, "no-jev", SKILLS, settings())

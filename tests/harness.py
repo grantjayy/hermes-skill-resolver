@@ -16,6 +16,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import threading
@@ -37,6 +38,7 @@ PLUGIN_FILES = ("plugin.yaml", "__init__.py", "semantic.py", "requirements.txt")
 EMBEDDINGS_URL = "https://api.voyageai.com/v1/embeddings"
 RERANK_URL = "https://api.voyageai.com/v1/rerank"
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
+SWEEP_NAME = re.compile(r'load the skill "([^"]+)" \(')  # the skill a sweep question asks about
 # Credential-shaped fixture keys: tests assert that neither reaches a log line or a receipt.
 VOYAGE_KEY = "pa-FixtureVoyageCredential0123456789abcdef"
 JEV_KEY = "jev-FixtureJevCredential0123456789abcdef"
@@ -115,35 +117,45 @@ class Wire:
     embeddings: list[list[str]] = field(default_factory=list)
     reranks: list[JsonObject] = field(default_factory=list)
     rerank_replies: list[JsonObject] = field(default_factory=list)
-    jevs: list[JsonObject] = field(default_factory=list)
+    sweeps: list[JsonObject] = field(default_factory=list)  # Jev requests about the whole library
+    jevs: list[JsonObject] = field(default_factory=list)  # Jev requests about the candidates' text
     jev_replies: list[JsonObject] = field(default_factory=list)
     authorizations: list[str] = field(default_factory=list)
     relevance: dict[str, float] = field(default_factory=dict)  # skill name -> rerank relevance
     # On: a document sharing no topic word with the rerank query scores 0.0 whatever ``relevance``
     # says, so only a query that names the task can rerank its skills above the floor.
     topical: bool = False
-    nouls: dict[str, float] = field(default_factory=dict)  # skill name -> Jev noul
+    nouls: dict[str, float] = field(default_factory=dict)  # skill name -> Jev noul, in both stages
+    sweep_nouls: dict[str, float] = field(default_factory=dict)  # where the sweep answers differently
     embedding_status: int = 200
     rerank_status: int = 200
-    jev_status: int = 200
+    jev_status: int = 200  # both Jev stages
+    check_status: int = 200  # the check alone
     jev_usage: JsonObject | None = None
     jev_reply_extra: JsonObject = field(default_factory=dict)  # merged into every Jev reply body
 
     def reset(self) -> None:
         for records in (
-            self.embeddings, self.reranks, self.rerank_replies, self.jevs, self.jev_replies, self.authorizations,
+            self.embeddings, self.reranks, self.rerank_replies, self.sweeps, self.jevs, self.jev_replies,
+            self.authorizations,
         ):
             records.clear()
         self.relevance.clear()
         self.nouls.clear()
-        self.embedding_status = self.rerank_status = self.jev_status = 200
+        self.sweep_nouls.clear()
+        self.embedding_status = self.rerank_status = self.jev_status = self.check_status = 200
         self.topical = False
         self.jev_usage = {"input_tokens": 17, "output_tokens": 3}
         self.jev_reply_extra = {}
 
     def bodies(self) -> str:
         """Every request body as sent, for content assertions."""
-        return json.dumps([self.embeddings, self.reranks, self.jevs])
+        return json.dumps([self.embeddings, self.reranks, self.sweeps, self.jevs])
+
+    def asked(self) -> list[str]:
+        """The skills the sweep asked about, in the order it asked."""
+        questions = [json_object(question) for sweep in self.sweeps for question in section(sweep, "questions").values()]
+        return [match[1] for question in questions if (match := SWEEP_NAME.search(json_text(question["instructions"])))]
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.authorizations.append(request.headers.get("authorization", ""))
@@ -174,12 +186,25 @@ class Wire:
             reply = {"data": data}
             self.rerank_replies.append(reply)
             return httpx.Response(200, json=reply)
+        if url == JEV_URL and "skills" not in section(body, "state"):
+            self.sweeps.append(body)
+            if self.jev_status != 200:
+                return httpx.Response(self.jev_status, json={"error": "fixture"})
+            nouls = {**self.nouls, **self.sweep_nouls}
+            swept: JsonObject = {}
+            for key, question in section(body, "questions").items():
+                match = SWEEP_NAME.search(json_text(json_object(question)["instructions"]))
+                if match is None:
+                    raise AssertionError(f"sweep question names no skill: {question!r}")
+                swept[key] = {"type": "noul", "noul": nouls.get(match[1], 0.0)}
+            return httpx.Response(200, json={"model": body["model"], "answers": swept, "usage": {"input_tokens": 1}})
         if url == JEV_URL:
             self.jevs.append(body)
-            if self.jev_status != 200:
+            status = self.jev_status if self.jev_status != 200 else self.check_status
+            if status != 200:
                 reply = {"error": "fixture", **self.jev_reply_extra}
                 self.jev_replies.append(reply)
-                return httpx.Response(self.jev_status, json=reply)
+                return httpx.Response(status, json=reply)
             skills = section(section(body, "state"), "skills")
             answers: JsonObject = {
                 key: {"type": "noul", "noul": self.nouls.get(json_text(json_object(skill)["name"]), 0.0)}
@@ -311,10 +336,10 @@ class Profile:
         )
 
     def turn(
-        self, message: str, *, history: Sequence[JsonObject] = (), retrieval_query: object = None,
-        session_id: str = "session", turn_id: str = "turn",
+        self, message: str, *, history: Sequence[JsonObject] = (), session_id: str = "session", turn_id: str = "turn",
     ) -> str:
-        """The context native pre_llm_call collection injects for one human turn after *history*."""
+        """The context native pre_llm_call collection injects for one human turn after *history*.
+        Returns once the turn's receipt is written too, which a real turn does not wait for."""
         from agent.turn_context import _collect_pre_llm_call_context
 
         agent = SimpleNamespace(
@@ -324,8 +349,9 @@ class Profile:
             context = _collect_pre_llm_call_context(
                 agent, effective_task_id="task", turn_id=turn_id, original_user_message=message,
                 messages=[*history, {"role": "user", "content": message}], conversation_history=list(history),
-                retrieval_query=retrieval_query, available_tools=frozenset({"skill_view"}), is_user_turn=True,
+                available_tools=frozenset({"skill_view"}), is_user_turn=True,
             )
+        finish_receipts()
         return json_text(context)
 
     def skill_query(self, query: str) -> JsonObject:
@@ -350,6 +376,15 @@ class Profile:
 
     def receipt_entries(self) -> list[Path]:
         return [entry for entry in self.scratch.iterdir() if entry.name.startswith("skill-recommendation-")]
+
+
+def finish_receipts() -> None:
+    """Wait for the receipts that returned turns are still writing."""
+    for thread in threading.enumerate():
+        if thread.name == f"{PLUGIN_ID}-receipt":
+            thread.join(30)
+            if thread.is_alive():
+                raise AssertionError("a receipt was not written")
 
 
 def stop_plugins() -> None:

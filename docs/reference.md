@@ -20,11 +20,13 @@ No stored path contains the plugin ID, so a renamed install reuses everything an
 
 ## Missing credentials
 
-Both keys are read through the profile's secret scope on every use.
+Both keys are read through the profile's secret scope on every use. The plugin logs one warning per profile, process and missing key.
 
-Without `VOYAGE_AI_API_KEY`, the background worker publishes a snapshot with no index. The gateway then admits messages as usual. Turns recommend only exact hits: declared triggers and bare skill names. Each turn receipt has `path: "exact"` and a retrieval stage with `status: "skipped"` and `error: "no_credential"`. `skill_query` returns `success: true`, the exact rows and `semantic_status: "exact_only"`. Nothing is sent to Voyage or TypeSafe. The plugin logs one warning per profile and process. After the key is added, the worker indexes on its next poll.
+Without `VOYAGE_AI_API_KEY`, the background worker publishes a snapshot with no index. The gateway then admits messages as usual. Jev alone judges the skills, and no reference file is named. Each turn receipt has a retrieval stage with `status: "skipped"`. After the key is added, the worker indexes on its next poll.
 
-Without `TYPESAFE_AI_JEV_KEY`, the Jev check is skipped and the rerank result is served. The log line and the receipt report `jev=no_credential`. The plugin logs one warning per profile and process. A key that cannot be resolved at all, such as a read with no profile scope while multiplexing, is not treated as missing. It fails the Jev check like an HTTP error.
+Without `TYPESAFE_AI_JEV_KEY`, the rerank result is served. The log line and the receipt report `sweep=no_credential` and `jev=no_credential`. A key that cannot be resolved at all, such as a read with no profile scope while multiplexing, is not treated as missing. It fails the sweep like an HTTP error.
+
+Without both, only exact hits are recommended: declared triggers and bare skill names. The receipt has `path: "exact"`, and `skill_query` returns `success: true`, the exact rows and `semantic_status: "exact_only"`.
 
 ## Discovery
 
@@ -46,9 +48,9 @@ Supported reference formats are `.md` and `.json` under `references/`, walked re
 
 Each skill contributes one document for its record (name, description, triggers and full body) and one document per reference file. A document over the model's per-input token limit is split into ordered chunks that rejoin to the exact original text. A skill scores as its best chunk.
 
-Per-document identities invalidate the index after body edits, reference edits, additions and deletions. A removed document has its rows deleted.
+Every chunk has its own identity, the digest of its text on disk. A vector is stored and shared under that identity, so an edit renews exactly the chunks it touches. A removed document has its rows deleted.
 
-Embedding requests respect the published Voyage limits for `voyage-4-large`: at most 1000 inputs and 120K tokens per request, and at most 32K tokens per input. Requests carry `truncation: false`, so an over-long input is an error, not a silently shortened prefix. A query over the per-input limit is embedded as its longest leading prefix within the limit.
+Embedding requests respect the published Voyage limits for `voyage-4-large`: at most 1000 inputs and 120K tokens per request, and at most 32K tokens per input. Requests carry `truncation: false`, so an over-long input is an error, not a silently shortened prefix. The limits are applied before redaction. A mask can add a few bytes, far less than the distance between the byte bound and the real token count. A query over the per-input limit is embedded as its longest leading prefix within the limit.
 
 Token counts come from the model's published tokenizer. `voyageai/voyage-4-large` at revision `bb931c2635a93efe400c24741363d8ff61d7bb32` is a Qwen2 ByteLevel BPE. It normalizes to NFC, covers all 256 byte symbols, has no unknown token and adds no BOS or EOS token. So it emits at most one token per NFC byte. The bound is the UTF-8 length of the NFC normalization. Raw UTF-8 length is not a bound, because NFC expands some code points. No `input_type` is sent, so Voyage adds no wrapper prompt.
 
@@ -68,10 +70,19 @@ Snapshot answers drop skills that native eligibility disables in the caller's co
 
 Each semantic row carries `match`: `"SKILL.md"`, or the skill-relative reference path that `skill_view(name, file_path=...)` accepts.
 
-## Rerank and the Jev check
+## Ranking
 
-1. The query embedding scores every document by its best chunk, with no `semantic.min_score` floor.
-2. Documents of anti-triggered and already loaded skills are removed. The top `rerank.pool_size` documents go to `POST https://api.voyageai.com/v1/rerank` in one call, with `return_documents: false` and `truncation: true`. Each document is sent as:
+A lookup reads one task: the message as the person typed it. The channel backfill and any skill text that Hermes put in the message are removed first, whichever wraps the other. Skills that must not be recommended are removed before any request: those the conversation already holds and those with an anti-trigger in the message.
+
+**Round 1** runs two searches at once.
+
+- **Sweep.** Jev answers one yes-or-no question per skill of the library, in parallel requests to `POST https://api.typesafe.ai/v1/systemone` of at most 160 skills. A question holds the skill's name, description and first 8 triggers. The state holds `message`, `previous_assistant_message`, the `rules` for a yes and the skills that the message carries (`already_loaded`).
+- **Index.** One Voyage request embeds the query, which is the last 1500 characters of the previous answer and the message. Every document is scored by its best chunk, with no floor.
+
+**Round 2** starts when both are done.
+
+- **Check.** Jev answers again about the sweep's best `jev.candidates` skills, the index's best 8 and every exact hit. The state now also holds, for each of them, the first `jev.doc_chars` characters of `SKILL.md` after its frontmatter and the first 400 of its best-matching reference file. The texts share a budget of 56,000 characters, so a long candidate list shortens each one.
+- **Files.** `POST https://api.voyageai.com/v1/rerank` scores up to `rerank.pool_size` documents of the same skills, the best one of each skill first. Each skill names its highest-relevance document. Each document is sent as:
 
    ```
    Skill: <name>
@@ -81,17 +92,29 @@ Each semantic row carries `match`: `"SKILL.md"`, or the skill-relative reference
    <the document text after its YAML frontmatter, first rerank.doc_chars characters>
    ```
 
-3. Each skill keeps its highest-relevance document.
-4. With Jev off, skills with relevance at or over `rerank.min_score` are kept in relevance order, up to `semantic.top_k`.
-5. With Jev on, the top `jev.candidates` skills go to `POST https://api.typesafe.ai/v1/systemone` in one request. The state holds `message`, `previous_assistant_message`, `conversation_topic` and the skills. `message` is what the human typed, first 2500 characters. `conversation_topic` is the retrieval query, first 1500 characters. Each skill has `name`, `description`, `matched_file` and `matched_text`, the first `jev.doc_chars` characters. A skill is kept when its relevance is at or over `rerank.min_score` and its Jev score is at or over `jev.min_score`. Skills are ordered by `sqrt(relevance × Jev score)`, then relevance, then name, up to `semantic.top_k`.
+Skills with a check score at or over `jev.min_score` are kept, best first, up to `semantic.top_k`.
 
-The request shape and question wording live as constants in `semantic.py`. `JEV_REVISION` is a digest of the wording. Change any string, cap or state field only after a new offline evaluation.
+`message` is sent whole up to 6000 characters, and as its first 4000 and last 2000 beyond that. The reranker's query is cut the same way. `previous_assistant_message` is the last 3000 characters. The requests stay under Jev's limits of 64k tokens per request and 32k for the state with one question. The request shapes and the question wording live as constants in `semantic.py`. `JEV_REVISION` is a digest of the wording. Change any string, cap or state field only after a new offline evaluation.
 
-Each skill reports one score. It is the composite when Jev answered. It is the rerank relevance when Jev is off, failed or has no key. It is the embedding score when rerank is off or failed.
+### When a stage gives no answer
 
-A rerank failure logs `skill rerank failed: <exception type>` and serves the embedding ranking from the same scores. Jev never runs without a successful rerank. A Jev failure logs `skill jev check failed: <exception type>` and serves the rerank result. Jev retries one 429 or 529 once while `jev.timeout` has time left. Both timeouts are httpx per-phase timeouts, not wall-clock caps. Neither warning includes the key or request content.
+`path=` in the log and `path` in the receipt name the stage that decided. Each skill reports that stage's score.
 
-For offline tuning, `rerank_document(name, path="", doc_chars=20000)` returns the rerank text a turn would send, from the published snapshot. `semantic.rerank_scores(query, documents, *, api_key, model, timeout)` returns Voyage relevance scores in input order, or `None` after logging the failure.
+| `path` | Decided by | When |
+|---|---|---|
+| `jev` | the check, at `jev.min_score` | normally |
+| `sweep` | the sweep, at 0.9 or `jev.min_score` if that is higher | the check failed |
+| `rerank` | rerank over the index's best documents, at `rerank.min_score` | Jev is off, has no key or failed |
+| `embedding` | the index, at `semantic.min_score` | rerank is off or failed too |
+| `exact` | declared triggers and bare names only | nothing else answered |
+
+A failed part of the sweep loses only the sweep's opinion of its own skills (`sweep=partial`). A failed rerank or index leaves the check in charge.
+
+Only Jev can tell a reply to the previous answer from a change of topic. So the last two rankings use the message alone, unless it is a bare approval: a task that the person left is never recommended.
+
+When no connection can be opened at all, the log says `skill providers unavailable` and only exact hits remain. Failures log `skill jev sweep failed`, `skill jev check failed` or `skill rerank failed` with the exception type, or `skill embedding failed` with the reason. Jev retries one 429 or 529 once while `jev.timeout` has time left. All timeouts are httpx per-phase timeouts, not wall-clock caps. No warning includes a key or request content.
+
+For offline tuning, `rerank_document(name, path="", doc_chars=2000)` returns the rerank text a turn would send, from the published snapshot. `semantic.rerank_scores(query, documents, *, api_key, model, timeout)` returns Voyage relevance scores in input order, or `None` after logging the failure.
 
 ## The injected block
 
@@ -99,22 +122,24 @@ A turn injects `<relevant_skills>`, one entry per skill sorted by score, then `<
 
 ```
 - <name> (score 0.82, <matched by>, <category>): <full description>
-  load: skill_view(name="<name>", file_path="<best document>")
+  load: skill_view(name="<name>"), then skill_view(name="<name>", file_path="<best reference file>")
 ```
 
-`file_path` is left out when the main skill file matched best. `<matched by>` is `semantic`, `name`, `trigger "<phrase>"`, or several of them. The category is left out when a skill has none. Exact hits join the Jev request to be scored. A declared trigger stays in the list whatever its Jev score. When Jev is off or does not answer, exact hits have no score and lead in library order. `skill_query` returns the same `score`, `matched_by`, `category` and `match`.
+The second call is left out when the main skill file matched best. `<matched by>` is `semantic`, `name`, `trigger "<phrase>"`, or several of them. The category is left out when a skill has none. `skill_query` returns the same `score`, `matched_by`, `category` and `match`.
 
-A bare skill name in the message is an exact hit too. A name is often an ordinary word, so the skill joins the Jev request beyond `jev.candidates`. It stays an exact hit only when its Jev score reaches `jev.min_score`. When Jev is off or does not answer, every name match is kept.
+An exact hit is a skill whose declared trigger or bare name occurs in the message as a whole phrase, in any case. Exact hits join the check to be scored. A declared trigger stays in the list whatever its score. A bare name is often an ordinary word, so it stays only when its score reaches `jev.min_score`. When Jev is off or does not answer, every exact hit is kept without a score and leads in library order.
 
-Anti-triggers are phrases in skill frontmatter: `metadata.hermes.anti_triggers` (or `anti-triggers`), else a top-level `anti_triggers` or `anti-triggers`, as a list or a single string. A skill is dropped when any phrase, lowercased and stripped, is a substring of the lowercased text. Turns match only the raw text the human sent, reduced to the text after the last `[New message]` marker. They never match the expanded retrieval query. `skill_query` matches its `query` argument.
+Anti-triggers are phrases in skill frontmatter: `metadata.hermes.anti_triggers` (or `anti-triggers`), else a top-level `anti_triggers` or `anti-triggers`, as a list or a single string. A skill is dropped when any phrase, lowercased and stripped, is a substring of the lowercased message. `skill_query` matches its `query` argument.
 
-A skill counts as loaded when the history holds a `skill_view` result with `success: true`, a nonempty `content` and `name`, and no `file` key. Linked-file reads, dedup stubs, failed loads and unparseable results do not count.
+A skill counts as loaded when the history holds a `skill_view` result with `success: true`, a nonempty `content` and `name`, and no `file` key. Linked-file reads, dedup stubs, failed loads and unparseable results do not count. It also counts when this message or an earlier one carries its whole text: a preloaded skill, a slash invocation, a stacked invocation, a bundle, a channel's auto-loaded skill or the skills of a scheduled job.
 
-## Contextual approvals and receipts
+## Previous answers and receipts
 
-Turns send Jev the latest visible assistant response before the current human message. The selector skips tool-call messages, reasoning, internal notices and messages from another session. An approval inherits the proposed action. A rejection or a change of topic does not. When no shared retrieval query exists, a recognized approval retrieves with the previous response. `skill_query` never reads conversation history.
+Turns send the latest visible assistant response before the current human message. The selector skips tool-call messages, reasoning, internal notices and messages from another session. An approval inherits the proposed action. A rejection or a change of topic does not. `skill_query` never reads conversation history. The plugin does not use the host's rewritten `retrieval_query`: the previous answer and the message found more of the right skills, so a lookup does not have to wait for the rewrite.
 
-Each turn writes a receipt to a private directory under `cache/scratch/skill-recommendation-*`. It records each skill's retrieval, rerank, Jev and final stage, the scrubbed request and response, model names, floors, timing and provider usage. Cost stays null because no provider reply carries a charge. The writer refuses unsafe symlink paths. Routine logs carry no message bodies or credentials.
+Credentials are redacted before any text leaves the process: the message, the previous answer, and the names, descriptions, triggers, paths and text of skills. Each input of the index is redacted on its own, so a long document is cut only where no credential lies across the cut. Matching and the index identities use the original text.
+
+Each turn writes a receipt to a private directory under `cache/scratch/skill-recommendation-*`, on a thread beside the turn. It is redacted as a whole. It records each skill's scores and final stage, the check and rerank requests and responses, the status, timing and usage of each sweep request, model names and floors. The writer refuses unsafe symlink paths. Routine logs carry no message bodies or credentials.
 
 ## Turns and startup
 
@@ -122,7 +147,7 @@ The `pre_llm_call` hook runs only for marked human turns where `skill_view` is a
 
 Gateway messages wait until the profile publishes its first snapshot. The `pre_gateway_dispatch` hook holds ordinary authorized messages outside the event loop. Internal events, gateway commands and unauthorized senders do not wait. If startup preparation fails, the gateway refuses the message before the model request and sends a startup failure notice. A missing Voyage key is not a failure: the worker publishes an exact-trigger snapshot.
 
-CLI and other non-gateway calls wait for startup within the remaining `plugins.hook_callback_timeout`, minus the query and ranking timeouts. An expired wait logs `reason=warmup_pending`. A finished preparation without a snapshot logs `reason=no_snapshot`.
+CLI and other non-gateway calls wait for startup within the remaining `plugins.hook_callback_timeout`, minus the timeouts of both rounds. An expired wait logs `reason=warmup_pending`. A finished preparation without a snapshot logs `reason=no_snapshot`.
 
 The worker discovers the library outside any session. Before injecting, a turn drops every skill that native eligibility disables in the turn's own context, including `skills.platform_disabled`. Turn recommendations never include a session's project skills. If the process working directory is itself a trusted project, its skills are recommended to every session of the profile.
 
@@ -148,7 +173,7 @@ The hook reads the arguments after the same coercion that the tool applies. When
 
 ## Log fields
 
-A turn logs one `skill_recommendation` line. Its fields are `exact=`, `semantic=`, `disabled=`, `anti=`, `loaded=`, `rerank=`, `rerank_ms=`, `pool=`, `jev=`, `jev_ms=`, `passed=`, `name_dropped=`, `embedding_requests=`, `snapshot_age_s=`, `waited_ms=` and `receipt=`. `rerank=` is `off`, `ok`, `failed` or `skipped`. `jev=` is `off`, `ok`, `failed`, `skipped` or `no_credential`. `skill_query` logs a `skill_query` line with the same rerank and Jev fields and `source=snapshot` or `source=inline`.
+A turn logs one `skill_recommendation` line. Its fields are `path=`, `exact=`, `semantic=`, `disabled=`, `anti=`, `loaded=`, `embed_ms=`, `sweep=`, `sweep_ms=`, `jev=`, `jev_ms=`, `rerank=`, `rerank_ms=`, `pool=`, `passed=`, `name_dropped=`, `embedding_requests=`, `snapshot_age_s=`, `waited_ms=` and `ms=`. `sweep=` is `off`, `no_credential`, `ok`, `partial` or `failed`. `jev=` is the check: `off`, `no_credential`, `ok`, `failed` or `skipped`. `rerank=` is `off`, `ok`, `failed` or `skipped`. A receipt that cannot be written logs `skill_recommendation receipt_failed`. `skill_query` logs a `skill_query` line with the same stage fields and `source=snapshot` or `source=inline`.
 
 ## Run the tests
 
