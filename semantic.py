@@ -14,11 +14,12 @@ import operator
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 
 import httpx
 
@@ -961,15 +962,34 @@ def _shared_key(model: str, text: str) -> str:
     return hashlib.sha256(f"{model}\0{text}".encode("utf-8")).hexdigest()
 
 
+_SHARED_TABLES = (
+    "CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, model TEXT NOT NULL, vector TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS parsed (digest BLOB PRIMARY KEY, vector BLOB NOT NULL)",
+)
+
+
+def _create_shared(path: Path) -> None:
+    """Put the store in place with its tables. Another process can look at any moment, and one of
+    the version before takes a store without tables for an unreadable one. A store that somebody
+    else creates meanwhile stays. After any failure the caller's own attempt reports the reason."""
+    with suppress(OSError, sqlite3.Error), tempfile.TemporaryDirectory(prefix=".shared-", dir=path.parent) as folder:
+        fresh = Path(folder) / path.name
+        connection = sqlite3.connect(fresh, isolation_level=None)
+        try:
+            for table in _SHARED_TABLES:
+                connection.execute(table)
+        finally:
+            connection.close()
+        os.link(fresh, path)
+
+
 def _shared_connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        _create_shared(path)
     connection = sqlite3.connect(path, timeout=30, isolation_level=None)
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, model TEXT NOT NULL, vector TEXT NOT NULL)"
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS parsed (digest BLOB PRIMARY KEY, vector BLOB NOT NULL)"
-    )
+    for table in _SHARED_TABLES:
+        connection.execute(table)
     return connection
 
 
@@ -992,6 +1012,8 @@ def _shared_get(path: Path, keys: Sequence[str]) -> dict[str, str]:
         finally:
             connection.close()
     except sqlite3.Error as exc:
+        if "no such table" in str(exc):
+            return {}  # nothing is stored yet: a process of the version before is creating the store
         raise SemanticUnavailable("Shared vector store is unreadable") from exc
     # Validate through the parse caches (a cache key of its own, next to the store).
     items = list(found.items())

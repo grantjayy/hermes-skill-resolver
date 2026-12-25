@@ -18,7 +18,7 @@ No stored path contains the plugin ID, so a renamed install reuses everything an
 
 `tests/test_resolver_settings.py` builds an index under the earlier ID, renames the install and checks that startup sends no embedding request.
 
-The number in a file name is the layout of the file (`_LAYOUT`). A process keeps the plugin version that it started with, so after an update two versions run side by side until the older processes end. A version with another layout leaves the files of the other alone, and going back to the version before finds its files as they were. Both use the shared vectors, so an update embeds nothing again. Delete files without a number, or with a lower one, once no process runs the version that wrote them.
+The number in a file name is the layout of the file (`_LAYOUT`). A process keeps the plugin version that it started with, so after an update two versions run side by side until the older processes end. A version with another layout leaves the files of the other alone, and going back to the version before finds its files as they were. Both use the shared vectors, so an update embeds nothing again. Once no process runs the version that wrote them, you can delete the `semantic_index` and `discovery` files that have no number or a lower one. Keep `shared_vectors.sqlite`.
 
 ## Missing credentials
 

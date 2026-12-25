@@ -2840,6 +2840,46 @@ def test_a_shared_store_failure_backs_off_instead_of_re_embedding(
     assert "- steady (score 1.00, semantic): Steady notes" in _turn("walk me through the telemetry steps").splitlines()
 
 
+def test_the_shared_store_appears_with_its_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process of the version before can look at the shared store while this one creates it. It
+    takes a store without tables for an unreadable one, and then refuses its first message."""
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    store = home / "cache/skills/shared_vectors.sqlite"
+    connect = sqlite3.connect
+    seen: list[str] = []
+
+    def look_after_each_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        if store.exists():
+            reader = connect(f"file:{store}?mode=ro", uri=True)
+            try:
+                reader.execute("SELECT key FROM vectors").fetchone()
+            except sqlite3.OperationalError as error:
+                seen.append(str(error))
+            finally:
+                reader.close()
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", look_after_each_connect)
+    _snapshot_library(home, monkeypatch)
+    assert store.exists() and seen == []
+
+
+def test_a_start_beside_an_unfinished_shared_store_serves_its_first_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The version before creates the store first and its tables after that. A start in between
+    finds a store in which nothing is stored yet, not an unreadable one."""
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    store = home / "cache/skills/shared_vectors.sqlite"
+    store.parent.mkdir(parents=True)
+    store.touch()
+    _embeddings, query, _worker = _snapshot_library(home, monkeypatch)
+    assert {row["name"] for row in query("build")["semantic"]} == {"steady", "spare"}
+
+
 def test_a_turn_does_not_recommend_a_skill_disabled_for_its_platform(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
