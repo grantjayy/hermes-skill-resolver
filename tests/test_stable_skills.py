@@ -145,7 +145,18 @@ class StableSkillGuardTests(unittest.TestCase):
         self.call_from("local", "skill_manage", {"operations": [self.edit("deploy-notes")]})
         self.assertIn("Changed deploy body.", self.body("deploy-notes"))
         notes = Path(self.directory.name) / "run" / "coding-loop" / "notes.md"
-        self.assertNotIn("stable skill", self.call_from("local", "write_file", {"path": str(notes), "content": "x"}))
+        support = self.profile.home / "skills" / "deploy-notes" / "references" / "coding-loop" / "example.md"
+        for path in (notes, support):
+            with self.subTest(path.parent.parent.name):
+                self.assertNotIn("stable skill", self.call_from("local", "write_file", {"path": str(path), "content": "x"}))
+                self.assertEqual(path.read_text().strip(), "x")
+
+    def test_the_displayed_name_reaches_no_stable_skill(self) -> None:
+        path = self.profile.home / "skills" / "coding-loop" / "SKILL.md"
+        path.write_text(path.read_text().replace("name: coding-loop", "name: coding-loop-guide"))
+        result = self.call_from("local", "skill_manage", {"operations": [self.edit("coding-loop-guide")]})
+        self.assertIn("stable skill(s) coding-loop-guide", result)
+        self.assertIn("Original coding loop body.", self.body("coding-loop"))
 
     def test_file_tools_reach_no_stable_skill(self) -> None:
         path = self.profile.home / "skills" / "coding-loop" / "SKILL.md"
@@ -158,6 +169,9 @@ class StableSkillGuardTests(unittest.TestCase):
             ("through a link", "write_file", {"path": str(link / "SKILL.md"), "content": "x"}),
             ("replace", "patch", {"path": str(path), "old_string": "Original", "new_string": "Changed"}),
             ("patch body", "patch", {"mode": "patch", "patch": patch}),
+            ("patch header with two spaces", "patch", {"patch": patch.replace("*** Update", "***  Update")}),
+            ("patch header without a space", "patch", {"patch": patch.replace("*** Update", "***Update")}),
+            ("move out", "patch", {"patch": f"*** Begin Patch\n*** Move File: {path} -> {path.parent.parent}/x.md\n*** End Patch"}),
         ):
             with self.subTest(label):
                 self.assertIn("stable skill(s) coding-loop", self.call_from("local", tool, args))

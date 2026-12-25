@@ -1363,30 +1363,29 @@ def _skill_manage_targets(args: object) -> set[str]:
     return {name.strip().rstrip("/").rsplit("/", 1)[-1] for name in names if isinstance(name, str) and name.strip()}
 
 
-_PATCHED_FILE = re.compile(r"^\*\*\* (?:(?:Update|Add|Delete|Move) File|Move to):\s*(.+?)\s*$", re.MULTILINE)
-
-
 def _written_stable_skills(tool_name: str, args: object, task_id: str, stable: frozenset[str]) -> set[str]:
-    """The stable skills whose files one ``write_file`` or ``patch`` call writes."""
+    """The stable skills whose folders one ``write_file`` or ``patch`` call writes into.
+
+    Read with the core's own patch parser and skill walk, so the guard and the tool agree on the target.
+    A trusted project's skill of the same name belongs to that repository and is not a stable skill."""
     args = coerce_tool_args(tool_name, copy.deepcopy(args)) if isinstance(args, dict) else {}
     paths = [args.get("path")]
     if tool_name == "patch" and isinstance(args.get("patch"), str):
-        for target in _PATCHED_FILE.findall(args["patch"]):
-            paths += target.split(" -> ")
-    paths = [path for path in paths if isinstance(path, str) and path.strip()]
-    if not paths:
-        return set()
-    from agent.skill_utils import get_all_skills_dirs
+        from tools.builtin.files.v4a import parse_v4a_patch
+
+        for operation in parse_v4a_patch(args["patch"])[0]:
+            paths += [operation.file_path, operation.new_path]
     from tools.builtin.files.guards import _resolved_or_raw
 
-    roots = [os.path.realpath(root) for root in get_all_skills_dirs()]
-    found: set[str] = set()
-    for path in paths:
-        real = Path(os.path.realpath(os.path.expanduser(_resolved_or_raw(path.strip(), task_id or "default"))))
-        for root in roots:
-            if real.is_relative_to(root):
-                found.update(stable.intersection(real.relative_to(root).parts[:-1]))
-    return found
+    targets = [Path(os.path.realpath(os.path.expanduser(_resolved_or_raw(path.strip(), task_id or "default"))))
+               for path in paths if isinstance(path, str) and path.strip()]
+    # The walk over the library runs only when a path names a stable skill at all.
+    named = stable.intersection(part for target in targets for part in target.parts)
+    if not named:
+        return set()
+    from tools.skill_lock import _skill_dirs
+
+    return {name for name, folder in _skill_dirs(set(named)) if any(target.is_relative_to(folder) for target in targets)}
 
 
 def _register_stable_guard(ctx: PluginContext) -> None:
@@ -1413,7 +1412,10 @@ def _register_stable_guard(ctx: PluginContext) -> None:
                 return {"action": "block", "message": (
                     "Refusing background review skill write: no skill name could be read from the "
                     "arguments. Send operations as an array of objects, each with its own name.")}
-            protected = sorted(targets & stable)
+            from tools.skill_lock import is_locked_skill
+
+            # Also a skill whose folder is listed and whose displayed name differs.
+            protected = sorted(name for name in targets if is_locked_skill(name, stable))
         else:
             protected = sorted(_written_stable_skills(tool_name, args, task_id, stable))
         if not protected:

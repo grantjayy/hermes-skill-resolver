@@ -144,7 +144,7 @@ By default every session may edit any skill, and a pin blocks only deletion. A `
 
 The refusal sends the agent to `edit_policy` in the skill's frontmatter. State there who may order a change and how to apply it. The hook does not read that field.
 
-The hook reads the arguments after the same coercion that the tool applies. When the background review sends a `skill_manage` call without a readable skill name, it refuses the call. A value that is not a list of names protects nothing and logs a warning. The hook does not read shell commands, so it stops an agent's normal editing and is no security boundary.
+The hook reads the arguments after the same coercion that the tool applies. When the background review sends a `skill_manage` call without a readable skill name, it refuses the call. A value that is not a list of names protects nothing and logs a warning. A skill that a trusted project keeps in its own repository is not protected, also when it has a listed name. The hook does not read shell commands, so it stops an agent's normal editing and is no security boundary.
 
 ## Log fields
 
