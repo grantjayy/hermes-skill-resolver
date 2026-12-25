@@ -503,7 +503,7 @@ class LibraryCredentialTests(unittest.TestCase):
                     document = profile.home / "skills" / "alpha" / "references" / "notes.md"
                     document.write_text(f"{head}deploy notes.")
                     if not keep_index:
-                        (profile.home / "cache" / "skills" / "semantic_index.sqlite").unlink()
+                        (profile.home / "cache" / "skills" / "semantic_index-v2.sqlite").unlink()
                     with profile.active():
                         self.assertEqual(profile.worker().tick(), "refreshed")
                     self.assertEqual(recommended(profile.turn("check the weather")), [])

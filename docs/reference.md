@@ -10,13 +10,15 @@ Settings come from `plugins.entries.hermes-skill-resolver.settings`. When that e
 
 No stored path contains the plugin ID, so a renamed install reuses everything an earlier install wrote and embeds nothing again:
 
-- `cache/skills/semantic_index.sqlite`: the profile index.
-- `cache/skills/semantic_index-project-<digest>.sqlite`: one index per trusted project.
-- `cache/skills/discovery.json`: the saved discovery.
+- `cache/skills/semantic_index-v2.sqlite`: the profile index.
+- `cache/skills/semantic_index-v2-project-<digest>.sqlite`: one index per trusted project.
+- `cache/skills/discovery-v2.json`: the saved discovery.
 - `<Hermes home>/cache/skills/shared_vectors.sqlite`: the vectors that every profile under one Hermes home shares.
 - `cache/scratch/skill-recommendation-*`: the turn receipts.
 
 `tests/test_resolver_settings.py` builds an index under the earlier ID, renames the install and checks that startup sends no embedding request.
+
+The number in a file name is the layout of the file (`_LAYOUT`). A process keeps the plugin version that it started with, so after an update two versions run side by side until the older processes end. A version with another layout leaves the files of the other alone, and going back to the version before finds its files as they were. Both use the shared vectors, so an update embeds nothing again. Delete files without a number, or with a lower one, once no process runs the version that wrote them.
 
 ## Missing credentials
 
@@ -54,7 +56,7 @@ Embedding requests respect the published Voyage limits for `voyage-4-large`: at 
 
 Token counts come from the model's published tokenizer. `voyageai/voyage-4-large` at revision `bb931c2635a93efe400c24741363d8ff61d7bb32` is a Qwen2 ByteLevel BPE. It normalizes to NFC, covers all 256 byte symbols, has no unknown token and adds no BOS or EOS token. So it emits at most one token per NFC byte. The bound is the UTF-8 length of the NFC normalization. Raw UTF-8 length is not a bound, because NFC expands some code points. No `input_type` is sent, so Voyage adds no wrapper prompt.
 
-A batch rejected mid-corpus rolls the whole transaction back and reports `semantic_status: "unavailable"`. The next attempt resumes from the last committed state. An index table from an older layout is left in place and never reused.
+A batch rejected mid-corpus rolls the whole transaction back and reports `semantic_status: "unavailable"`. The next attempt resumes from the last committed state.
 
 Vectors are stored once per model and exact chunk text in the shared store. Each profile keeps its own index of the skills it may suggest. Provider calls never hold the index write lock. Publication is one short transaction that re-plans against the stored rows and refuses an obsolete plan. A shared store that cannot be read fails the refresh before any provider call. A shared store that cannot be written still gets the paid vectors into the profile index, then fails the refresh. Parsed vectors are also cached as binary doubles, keyed by a digest of the stored JSON text.
 
@@ -64,7 +66,7 @@ Normally `skill_query` serves the snapshot that the background worker last publi
 
 `skill_query` discovers inline instead when `refresh.enabled` is false, when no snapshot exists yet, or when the calling context has trusted project skill directories. The inline path checks the library and the index at query time and checks the metadata again after the provider calls. It reports `"fresh"`, or `"stale"` when the library changed during the query.
 
-A query with trusted project skill directories keeps its own discovery in memory for the four most recently used project scopes. It never writes `discovery.json`. It uses its own index, named by a digest of the main checkout of the project root, so every worktree of one repository shares it.
+A query with trusted project skill directories keeps its own discovery in memory for the four most recently used project scopes. It never writes the saved discovery. It uses its own index, named by a digest of the main checkout of the project root, so every worktree of one repository shares it.
 
 Snapshot answers drop skills that native eligibility disables in the caller's context. While the worker's latest discovery has failed, they return `"discovery_failed"` with that error.
 
@@ -157,7 +159,7 @@ Each profile runs one background worker. It is the only part that rediscovers th
 
 Most edits touch only the text of a skill: the body of its `SKILL.md` or a file under its `references/`. Such an edit does not rediscover the library. The worker checks the metadata of every watched file, reads the changed files again and replaces those documents. It logs `skill_discovery updated ms=<time>`. Everything else runs native discovery again and logs `skill_discovery scanned ms=<time>`: new frontmatter, an added, removed or renamed skill, a file outside `references/`, other permissions, a folder that was replaced or is a link, a skill whose name another file claims too, a changed config or root, any change in a trusted project, and a library or config that changes while it is read.
 
-Each profile saves validated discovery in `cache/skills/discovery.json`, after every scan and otherwise at most every 10 minutes. A restart reuses it when the library key matches, and brings its text up to date the same way. Saved data that needs a scan or is malformed logs `cache_rejected`. A failed cache write logs `cache_write_failed`.
+Each profile saves validated discovery, after every scan and otherwise at most every 10 minutes. A restart reuses it when the library key matches, and brings its text up to date the same way. Saved data that needs a scan or is malformed logs `cache_rejected`. A failed cache write logs `cache_write_failed`.
 
 A discovery failure keeps the last snapshot and logs the skill, path and error class. A library that changes during a scan keeps the snapshot and retries after a pause. The pause doubles per attempt, from 1.5 seconds up to the poll interval. Each discarded scan logs `skill_discovery scan_discarded attempt=<n> ms=<scan time> changed=<first path that moved>`. Profiles in one gateway process scan one at a time.
 

@@ -1131,10 +1131,8 @@ def _sync_index(
                     unstored = exc
     connection.execute("BEGIN IMMEDIATE")
     try:
-        # The superseded caches -- first a per-name ``embeddings`` table, then a per-document one
-        # with no chunk column -- are left on disk untouched and never read. Creating this table
-        # inside the publishing transaction keeps the upgrade atomic: nothing is published until
-        # every changed chunk has a vector.
+        # Creating the table inside the publishing transaction keeps a first build atomic: nothing is
+        # published until every changed chunk has a vector.
         connection.execute(
             "CREATE TABLE IF NOT EXISTS document_embeddings (name TEXT NOT NULL, document TEXT NOT NULL, chunk INTEGER NOT NULL, identity TEXT NOT NULL, model TEXT NOT NULL, vector TEXT NOT NULL, PRIMARY KEY (name, document, chunk))"
         )
