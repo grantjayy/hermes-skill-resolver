@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
+import contextvars
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import copy
@@ -19,6 +22,8 @@ import time
 from typing import Literal, cast
 import uuid
 
+import httpx
+
 from agent.secret_scope import get_secret
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.plugins import PluginContext
@@ -28,6 +33,7 @@ import tools.skills_tool as _skills_tool
 from .semantic import (
     JEV_REVISION,
     JevCheck,
+    JevSkill,
     RerankCheck,
     Scores,
     SkillCandidate,
@@ -36,12 +42,20 @@ from .semantic import (
     SemanticUnavailable,
     _Generation,
     _Obsolete,
+    ask_jev,
+    check_questions,
+    clip_message,
     current_generation,
-    jev_check,
+    jev_state,
     rank,
     recommendations,
+    redact,
+    redact_known_values,
+    redact_library,
     refresh,
     rerank_check,
+    sweep_batches,
+    sweep_questions,
     warm_generation,
 )
 
@@ -495,18 +509,28 @@ def _candidates_current(candidates: tuple[SkillCandidate, ...]) -> bool:
     return cached[0] == key and _still_valid(cached[1], cached[2])
 
 
-_Triggers = tuple[tuple[SkillCandidate, tuple[re.Pattern[str], ...]], ...]
+# (the phrase as a plain-text prefilter, its pattern); the prefilter is None when case folding could
+# make it miss a match.
+_Phrase = tuple[str | None, re.Pattern[str]]
+_Triggers = tuple[tuple[SkillCandidate, tuple[_Phrase, ...]], ...]
+# re.IGNORECASE equates these characters with an ASCII letter; str.lower() alone does not.
+_CASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
 
 
 def _compiled_triggers(candidates: tuple[SkillCandidate, ...]) -> _Triggers:
-    """The exact per-trigger patterns the matcher always used, compiled once per candidate set.
-    Only skill_query reads this cache; turns use the patterns compiled into their snapshot."""
+    """Each skill's name and declared triggers as whole-phrase patterns, compiled once per
+    candidate set. Only inline skill_query reads this cache; turns use their snapshot's."""
     cached = _TRIGGER_CACHE.get("value")
     if cached is not None and cached[0] is candidates:
         return cached[1]
     compiled = tuple(
-        (item, tuple(re.compile(r"(?<![\w-])" + re.escape(trigger) + r"(?![\w-])", re.IGNORECASE)
-                     for trigger in (item.name, *item.triggers)))
+        (item, tuple(
+            (
+                phrase.lower() if phrase.isascii() else None,
+                re.compile(r"(?<![\w-])" + re.escape(phrase) + r"(?![\w-])", re.IGNORECASE),
+            )
+            for phrase in (item.name, *item.triggers)
+        ))
         for item in candidates
     )
     _TRIGGER_CACHE["value"] = (candidates, compiled)
@@ -516,35 +540,27 @@ def _compiled_triggers(candidates: tuple[SkillCandidate, ...]) -> _Triggers:
 _TRIGGER_CACHE: dict[str, tuple[tuple[SkillCandidate, ...], _Triggers]] = {}
 
 
-def _exact_matches(triggers: _Triggers, text: str) -> list[dict[str, str]]:
-    return [
-        {"name": item.name, "description": item.description}
-        for item, patterns in triggers
-        if any(pattern.search(text) for pattern in patterns)
-    ]
+def _exact_hits(triggers: _Triggers, text: str) -> dict[str, str]:
+    """Every skill whose name or declared trigger occurs in *text*, in library order, with why:
+    ``trigger "<phrase>"`` for its first declared trigger found, else ``name``.
 
+    A declared trigger is a deliberate phrase. A name like ``setup`` or ``quality`` is an ordinary
+    word, so Jev has to confirm a hit on the name alone. Thousands of phrases are searched on every
+    turn: the plain substring test rejects nearly all of them before a pattern runs."""
+    folded = text.translate(_CASE_FOLD).lower()
 
-def _name_only_matches(triggers: _Triggers, text: str) -> set[str]:
-    """Skills whose bare name occurs in *text* while none of their declared ``triggers`` do.
-    Names like ``setup`` or ``quality`` are ordinary words, so a turn asks Jev about these
-    instead of injecting them unconditionally; a declared trigger is a deliberate phrase."""
-    return {
-        item.name for item, (name, *declared) in triggers
-        if name.search(text) and not any(pattern.search(text) for pattern in declared)
-    }
+    def found(phrase: _Phrase) -> bool:
+        plain, pattern = phrase
+        return (plain is None or plain in folded) and pattern.search(text) is not None
 
-
-def _matched_by(triggers: _Triggers, text: str) -> dict[str, str]:
-    """Why each exact hit matched *text*: ``trigger "<phrase>"`` for its first declared trigger
-    found, else ``name``. Shown on the injected line and returned by skill_query."""
-    reasons: dict[str, str] = {}
+    hits: dict[str, str] = {}
     for item, (name, *declared) in triggers:
-        phrase = next((trigger for trigger, pattern in zip(item.triggers, declared) if pattern.search(text)), None)
+        phrase = next((trigger for trigger, compiled in zip(item.triggers, declared) if found(compiled)), None)
         if phrase is not None:
-            reasons[item.name] = f"trigger {json.dumps(phrase, ensure_ascii=False)}"
-        elif name.search(text):
-            reasons[item.name] = "name"
-    return reasons
+            hits[item.name] = f"trigger {json.dumps(phrase, ensure_ascii=False)}"
+        elif found(name):
+            hits[item.name] = "name"
+    return hits
 
 
 def _skill_files(names: Sequence[str]) -> dict[str, Path]:
@@ -666,7 +682,7 @@ class _Snapshot:
     """What turns serve: one candidate set, its compiled trigger patterns and the generation built
     for exactly that set, published together by the background worker so a turn never pairs a
     skill with another set's vectors and never compiles a pattern. Without a Voyage key the worker
-    publishes no generation, and turns serve exact triggers only."""
+    publishes no generation, and nothing is ranked by its text."""
 
     candidates: tuple[SkillCandidate, ...]
     triggers: _Triggers
@@ -675,26 +691,31 @@ class _Snapshot:
     passages: _Passages
     descriptions: Mapping[str, str]
     anti_triggers: _AntiTriggers
+    sweep: tuple[tuple[str, str], ...]  # every skill with Jev's question about it, ready to send
+
+
+_EXCERPT_MARGIN = 500
 
 
 @dataclass(frozen=True)
 class _Passage:
-    """One indexed document as the reranker and the Jev check read it. ``document.text`` is the
-    string the candidate already holds, so a passage copies no text."""
+    """One indexed document as the reranker and the Jev check read it, redacted. ``document.text``
+    is the string the candidate already holds, so a passage copies no text."""
 
     name: str
     description: str
     document: SkillDocument
 
     def body(self, limit: int) -> str:
-        """The document's own text after YAML frontmatter, first *limit* characters."""
+        """The document's own text after YAML frontmatter, first *limit* characters. The scrub
+        reads past the excerpt, so a credential that its end would cut in half is still whole."""
         start = self.document.start
-        return self.document.text[start:start + limit]
+        return redact_library(self.document.text[start:start + limit + _EXCERPT_MARGIN])[:limit]
 
     def rerank_text(self, limit: int) -> str:
         path = self.document.path
         where = f"Reference file: {path}\n\n" if path else "Main skill file\n\n"
-        return f"Skill: {self.name}\nSkill description: {self.description}\n{where}{self.body(limit)}"
+        return redact_library(f"Skill: {self.name}\nSkill description: {self.description}\n{where}") + self.body(limit)
 
 
 _Passages = Mapping[tuple[str, str], _Passage]  # (skill, document path) -> passage
@@ -707,6 +728,13 @@ def _passages(candidates: Sequence[SkillCandidate]) -> dict[tuple[str, str], _Pa
     }
 
 
+def _snapshot(candidates: tuple[SkillCandidate, ...], generation: _Generation | None) -> _Snapshot:
+    return _Snapshot(
+        candidates, _compiled_triggers(candidates), generation, time.monotonic(), _passages(candidates),
+        {item.name: item.description for item in candidates}, _anti_index(candidates), sweep_questions(candidates),
+    )
+
+
 # Latest snapshot per profile, keyed by ``hermes_home_key``. Replaced by a single assignment, so a
 # turn reads either the previous pair or the new one, never a mix.
 _SNAPSHOTS: dict[str, _Snapshot] = {}
@@ -716,7 +744,7 @@ _SNAPSHOTS: dict[str, _Snapshot] = {}
 _DISCOVERY_ERRORS: dict[str, str] = {}
 
 
-def rerank_document(name: str, path: str = "", doc_chars: int = 20000) -> str | None:
+def rerank_document(name: str, path: str = "", doc_chars: int = 2000) -> str | None:
     """The rerank text turns send for skill *name*'s document *path* ("" is the main skill file)
     at ``rerank.doc_chars`` = *doc_chars*, from this profile's published snapshot (None before the
     first snapshot or for a document it does not hold). With ``semantic.rerank_scores`` it lets an
@@ -744,24 +772,14 @@ def _current_message(text: str) -> str:
     return text.rsplit("[New message]", 1)[-1].strip()
 
 
-def _redact(text: str) -> str:
-    """*text* as it may leave the process or be stored: the native egress scrub (the full
-    pattern list plus the bare ``Bearer <opaque>`` sweep no pattern can key on, failing closed),
-    then the forced URL-userinfo scrub egress leaves to callers."""
-    from agent.redact import redact_for_egress, redact_sensitive_text
-
-    return redact_sensitive_text(redact_for_egress(text), force=True, redact_url_credentials=True)
-
-
 # Assistant content parts that hold model reasoning rather than the answer the human saw.
 _REASONING_PARTS = frozenset({"reasoning", "thinking", "redacted_thinking"})
 
-# A message that approves or continues the action the previous answer proposed, so that answer
-# is the retrieval query. Native TRIVIAL_PROMPT_RE names every bare acknowledgement, approving or
-# not ("no", "thanks", "hi"), and omits the explicit approvals ("Approved"); this set decides
-# retrieval only, never Jev, which reads the proposal for any message. Anchored like the native
-# pattern: the whole message is the phrase plus punctuation, so "Do not send it" and "Remove the
-# deadline and send it" keep their own text.
+# A message that approves or continues the action the previous answer proposed: its task is in that
+# answer even when Jev cannot say so. Native TRIVIAL_PROMPT_RE names every bare acknowledgement,
+# approving or not ("no", "thanks", "hi"), and omits the explicit approvals ("Approved"). Anchored
+# like the native pattern: the whole message is the phrase plus punctuation, so "Do not send it"
+# and "Remove the deadline and send it" are no approvals.
 _APPROVAL_RE = re.compile(
     r"^(?:yes|y|yep|yeah|ok|okay|sure|approved|approve|confirmed|agreed|continue|go ahead|do it|proceed|lgtm)"
     r"[\W_]*$",
@@ -779,9 +797,46 @@ def _approves(message: str) -> bool:
 _SENDER_TAG_RE = re.compile(r"^\[[^\n]*?\] ")
 
 
-def _human_text(user_message: str) -> str:
-    """The text the human typed this turn: the gateway channel backfill and sender tag removed."""
-    return _SENDER_TAG_RE.sub("", _current_message(user_message), count=1)
+# Hermes puts a skill's whole text in front of the task when a session or a card preloads it, a
+# channel auto-loads it or someone invokes it. Each copy opens with a note that names the skill; a
+# bundle lists its names once. The gateway then wraps the message like any other: the sender's
+# ``[name] `` in a shared session, and channel backfill before ``[New message]``.
+_CARRIED_PREFIX = "[IMPORTANT: The "
+_PRELOADED_PREFIX = "[IMPORTANT: The user launched this CLI session with the "
+_CARRIED_START_RE = re.compile(r"(?:\A|\[New message\]\n)(?:\[[^\n]*?\] )??(?=\[IMPORTANT: The )")
+_CARRIED_RE = re.compile(
+    r'^\[IMPORTANT: The (?:user launched this CLI session with the |user has invoked the )?"([^"\n]+)" skill\b(?! bundle)',
+    re.MULTILINE,
+)
+# The header line, a blank line, an optional ``Bundle:`` line, then the names.
+_BUNDLE_RE = re.compile(
+    r"\[IMPORTANT: The user has invoked the [^\n]* skill bundle, [^\n]*\n(?:[^\n]*\n){1,2}?Skills loaded: ([^\n]+)"
+)
+
+
+def _typed_text(user_message: str) -> tuple[str, list[str]]:
+    """(the current message without the skill text Hermes put in it, the skills that text belongs
+    to). The text is "" when the message holds nothing but skills. One layer can hold another: a
+    channel auto-loads its skill in front of an invoked one."""
+    text = user_message
+    carried: list[str] = []
+    while _CARRIED_PREFIX in text and (start := _CARRIED_START_RE.search(text)) is not None:
+        text = text[start.end():]
+        bundle = _BUNDLE_RE.match(text)
+        names = bundle.group(1).split(", ") if bundle else _CARRIED_RE.findall(text)
+        if not names:
+            break  # another kind of note
+        carried += names
+        from session_rules import turns
+
+        if not text.startswith(_PRELOADED_PREFIX):
+            text = turns.extract_user_instruction_from_skill_message(text) or ""
+        elif turns._SKILL_DIR_NOTE_END in text:
+            # The host's reader of this layout is private: a preloaded skill ends like an auto-loaded one.
+            text = turns._auto_load_typed_text(text)
+        else:
+            break  # a skill without a directory has no footer, so its end cannot be found
+    return _current_message(text), list(dict.fromkeys(carried))
 
 
 def _previous_assistant_message(history: object, session_id: str) -> str:
@@ -822,15 +877,16 @@ def _previous_assistant_message(history: object, session_id: str) -> str:
             ]
         text = strip_think_blocks(None, flatten_message_text(content, sep=""))
         if text.strip():
-            return _redact(text)  # the answer as seen, whitespace included: only credentials change
+            return redact(text)  # the answer as seen, whitespace included: only credentials change
     return ""
 
 
-def _write_receipt(home: Path, record: Mapping[str, object]) -> None:
-    """Store one turn's receipt as ``<home>/cache/scratch/skill-recommendation-<id>/receipt.json``.
+def _write_receipt(home: Path, record: Mapping[str, object], decisions: Collection[_Decision]) -> None:
+    """Store one turn's receipt as ``<home>/cache/scratch/skill-recommendation-<id>/receipt.json``:
+    *record*, and one row of ``skills`` per decision.
 
     Each receipt is its own top-level scratch entry so native scratch retention (an entry goes
-    24h after its last write) bounds storage; nothing here deletes. The record is redacted with
+    24h after its last write) bounds storage; nothing here deletes. All of it is redacted with
     its structure before it is serialized: a field the native classifier names as a credential
     (``password``, ``token``, ``*_api_key``...) is masked whole, since an opaque value under it has
     no shape a text scrub can key on; every other string, keys included, gets the text scrub.
@@ -841,10 +897,10 @@ def _write_receipt(home: Path, record: Mapping[str, object]) -> None:
 
     def redacted(value: object) -> object:
         if isinstance(value, str):
-            return _redact(value)
+            return redact(value)
         if isinstance(value, Mapping):
             return {
-                _redact(str(key)): "***" if is_secret_field_name(key) else redacted(item)
+                redact(str(key)): "***" if is_secret_field_name(key) else redacted(item)
                 for key, item in value.items()
             }
         if isinstance(value, (list, tuple)):
@@ -853,7 +909,11 @@ def _write_receipt(home: Path, record: Mapping[str, object]) -> None:
 
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         raise OSError("receipts need no-follow directory descriptors, which this platform lacks")
-    data = json.dumps(redacted(record), ensure_ascii=False).encode("utf-8")
+    skills = [
+        {key: redact_library(value) if isinstance(value, str) else value for key, value in asdict(decision).items()}
+        for decision in decisions
+    ]
+    data = json.dumps({**{key: redacted(value) for key, value in record.items()}, "skills": skills}, ensure_ascii=False).encode("utf-8")
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptors = [os.open(home, os.O_RDONLY | os.O_DIRECTORY)]  # the profile root is trusted as configured
     try:
@@ -880,18 +940,37 @@ def _write_receipt(home: Path, record: Mapping[str, object]) -> None:
             os.close(descriptor)
 
 
+def _keep_receipt(home: Path, record: Mapping[str, object], decisions: Collection[_Decision]) -> None:
+    """Store a receipt beside the turn: redacting and writing it takes longer than the rest of the
+    plugin's own work. A failure only warns: the turn already has its answer."""
+
+    def write() -> None:
+        try:
+            _write_receipt(home, record, decisions)
+        except Exception as error:  # nothing waits for this thread, so the log is where a failure shows
+            logger.warning("skill_recommendation receipt_failed: %s", type(error).__name__)
+
+    # The host runs hooks on daemon threads, and a thread inherits that. A one-shot process would
+    # exit with its receipt half done.
+    thread = threading.Thread(
+        target=contextvars.copy_context().run, args=(write,), name="hermes-skill-resolver-receipt", daemon=False,
+    )
+    try:
+        thread.start()
+    except RuntimeError as error:  # out of threads, or the interpreter is shutting down
+        logger.warning("skill_recommendation receipt_failed: %s", type(error).__name__)
+
+
 def _anti_triggered(index: _AntiTriggers, text: str) -> set[str]:
-    """Skills with an anti-trigger phrase inside *text*'s current message. Callers pass only what
-    the human typed: the expanded retrieval query paraphrases the request and would drop skills on
-    words the human never used."""
+    """Skills with an anti-trigger phrase inside *text*'s current message."""
     lowered = _current_message(text).lower()
     return {name for name, phrases in index if any(phrase in lowered for phrase in phrases)}
 
 
 def _loaded_skills(history: object) -> set[str]:
     """Skills whose complete instructions a native ``skill_view`` result already put in this
-    conversation: the loader's JSON with ``success`` true, a nonempty ``content`` and ``name``, and
-    no ``file`` key. A linked-file read carries ``file`` and a repeat-view dedup stub carries
+    conversation, or an earlier message carried: the loader's JSON with ``success`` true, a
+    nonempty ``content`` and ``name``, and no ``file`` key. A linked-file read carries ``file`` and a repeat-view dedup stub carries
     ``file`` and no content, so neither counts; persisted, pruned or otherwise non-JSON results are
     ignored, which leaves the skill recommendable."""
     if not isinstance(history, list):
@@ -906,6 +985,8 @@ def _loaded_skills(history: object) -> set[str]:
             function = call.get("function") if isinstance(call, dict) else None
             if isinstance(function, dict) and isinstance(call.get("id"), str):
                 called[call["id"]] = function.get("name")
+        if message.get("role") == "user" and isinstance(message.get("content"), str):
+            loaded.update(_typed_text(message["content"])[1])
         if message.get("role") != "tool":
             continue
         call_id = message.get("tool_call_id")
@@ -976,24 +1057,9 @@ def _warn_missing_credential(name: str, effect: str) -> None:
 
 
 def _voyage_missing() -> None:
-    _warn_missing_credential("VOYAGE_AI_API_KEY", "recommending exact-trigger matches only")
-
-
-def _secret_unset(name: str) -> bool:
-    """True when *name* resolves to no value. A credential that cannot be resolved at all (no
-    profile scope while multiplexing) is not reported as unset: the provider call resolves it
-    again inside its own failure boundary, which logs the error."""
-    try:
-        return not get_secret(name, "")
-    except Exception:
-        return False
-
-
-def _exact_only(rerank: _Rerank, jev: _Jev) -> _Choice:
-    """No semantic ranking, because no Voyage key is set or the snapshot has no index yet: only
-    exact hits are recommended. Enabled stages report ``skipped``, as when nothing was left to
-    rerank."""
-    return _Choice([], "skipped" if rerank.enabled else "off", 0.0, 0, "skipped" if jev.enabled else "off", 0.0)
+    _warn_missing_credential(
+        "VOYAGE_AI_API_KEY", "skills are not indexed, so only Jev and exact-trigger matches recommend them",
+    )
 
 
 @dataclass(frozen=True)
@@ -1002,17 +1068,17 @@ class _Rerank:
     model: str = "rerank-2.5"
     pool_size: int = 40
     timeout: float = 4.0
-    min_score: float = 0.5
-    doc_chars: int = 20000
+    min_score: float = 0.5  # decides only when Jev gave no answer
+    doc_chars: int = 2000
 
 
 @dataclass(frozen=True)
 class _Jev:
     enabled: bool = True
-    model: str = "jev-1.13.0"  # pinned: the question wording was measured against this model
-    candidates: int = 6
-    doc_chars: int = 1000
-    min_score: float = 0.4
+    model: str = "jev-1.16.0"  # pinned: the question wording was measured against this model
+    candidates: int = 16
+    doc_chars: int = 2000
+    min_score: float = 0.6
     timeout: float = 2.0
 
 
@@ -1090,14 +1156,49 @@ def _unfiltered(api_key: str, model: str) -> SemanticConfig:
     return SemanticConfig(api_key=api_key, model=model, top_k=sys.maxsize, min_score=-math.inf)
 
 
+# Scores each query against one index, on a lookup's shared connections.
+_Retrieve = Callable[[Sequence[str], httpx.Client], list[Scores]]
+
+
+def _voyage_key() -> str:
+    """The Voyage key, or "" after the one warning that it is missing."""
+    key = get_secret("VOYAGE_AI_API_KEY", "")
+    if not isinstance(key, str):
+        raise ValueError("Voyage credential must be a string")
+    if not key:
+        _voyage_missing()
+    return key
+
+
+def _retriever(
+    snapshot: _Snapshot, on_embedding_request: Callable[[], None] | None = None,
+) -> tuple[str, _Retrieve | None]:
+    """(the Voyage key, how to score queries against *snapshot*'s index); None without a key or an
+    index."""
+    key, generation = _voyage_key(), snapshot.generation
+    if not key or generation is None:
+        return key, None
+    config = _unfiltered(key, generation.model)
+    return key, lambda queries, client: rank(queries, generation, config, on_embedding_request=on_embedding_request, client=client)
+
+
 _Ranked = list[tuple[str, float, str]]  # (skill, reported score, best document path)
 
-# Where one skill's path through a recommendation ended. ``selected`` is a semantic row before a
+# Where one skill's path through a recommendation ended. ``selected`` is a ranked row before a
 # turn's eligibility check, which resolves it to ``recommended`` or ``disabled``.
 _Stage = Literal[
-    "selected", "recommended", "disabled", "anti", "loaded", "retrieval_floor", "pool",
-    "rerank_floor", "jev_candidates", "jev_floor", "top_k", "name_dropped",
+    "selected", "recommended", "disabled", "anti", "loaded", "jev_candidates", "jev_floor", "sweep_floor",
+    "pool", "rerank_floor", "retrieval_floor", "top_k", "name_dropped",
 ]
+
+# Skills the index adds to the check beside the sweep's best: it reads whole files, so it finds a
+# skill whose description never mentions the task.
+_INDEX_CANDIDATES = 8
+# The sweep judges a skill by its description alone. When it has to decide without the check, only
+# a near-certain yes counts.
+_SWEEP_FLOOR = 0.9
+# The end of the previous answer names the task that a short reply continues.
+_CONTEXT_CHARS = 1500
 
 
 @dataclass
@@ -1106,9 +1207,10 @@ class _Decision:
     receipt's per-skill row."""
 
     skill: str
-    retrieval_score: float
-    retrieval_document: str
     stage: _Stage | None = None
+    retrieval_score: float | None = None
+    retrieval_document: str | None = None
+    sweep_noul: float | None = None
     rerank_score: float | None = None
     rerank_document: str | None = None
     jev_noul: float | None = None
@@ -1117,158 +1219,211 @@ class _Decision:
 @dataclass(frozen=True)
 class _Choice:
     rows: _Ranked
+    path: str  # what ordered the rows: jev | sweep | rerank | embedding | exact (nothing ranked)
+    query: str
+    retrieval: str  # ok | failed | skipped (no key or no index)
+    retrieval_ms: float
+    sweep: str  # off | no_credential | ok | partial | failed
+    sweep_ms: float
+    jev: str  # off | no_credential | ok | failed | skipped
+    jev_ms: float
     rerank: str  # off | ok | failed | skipped
     rerank_ms: float
     pool: int
-    jev: str  # off | ok | failed | skipped | no_credential
-    jev_ms: float
-    passed: int = 0  # semantic skills that cleared every floor, before top_k
-    named: frozenset[str] | None = None  # name-only matches Jev confirmed; None = unchecked
-    exact: Mapping[str, tuple[float, str]] | None = None  # exact hit -> (noul, document) Jev scored
-    decisions: Mapping[str, _Decision] = field(default_factory=dict)
-    reranked: RerankCheck | None = None  # the rerank exchange whenever one was attempted
-    check: JevCheck | None = None  # the Jev exchange whenever one was attempted
+    passed: int  # ranked skills that cleared the floor, before top_k
+    exact: Mapping[str, tuple[float, str]]  # exact hit -> (Jev's score, document), when Jev answered
+    dropped: frozenset[str]  # hits on a bare name that Jev did not confirm
+    decisions: Mapping[str, _Decision]
+    error: str | None  # why the index gave no answer
+    swept: Sequence[JevCheck]
+    check: JevCheck | None
+    reranked: RerankCheck | None
+
+
+def _jev_credential(jev: _Jev) -> tuple[str, str]:
+    """(key, status). A key that cannot be resolved at all, such as a read with no profile scope
+    while multiplexing, is a failure and not a missing key."""
+    if not jev.enabled:
+        return "", "off"
+    try:
+        key = get_secret("TYPESAFE_AI_JEV_KEY", "")
+    except Exception as error:
+        logger.warning("skill jev sweep failed: %s", type(error).__name__)
+        return "", "failed"
+    if isinstance(key, str) and key:
+        return key, "ok"
+    _warn_missing_credential("TYPESAFE_AI_JEV_KEY", "ranking skills without Jev")
+    return "", "no_credential"
 
 
 def _choose(
-    scores: Scores, excluded: Mapping[str, _Stage], min_score: float, top_k: int, rerank: _Rerank, jev: _Jev,
-    passages: _Passages, query: str, message: str, voyage_key: str,
-    *, previous_assistant_message: str, named: Collection[str] = (), exact: Collection[str] = (),
+    snapshot: _Snapshot, retrieve: _Retrieve | None, voyage_key: str, message: str,
+    excluded: Mapping[str, _Stage], hits: Mapping[str, str], min_score: float, top_k: int, rerank: _Rerank, jev: _Jev,
+    *, previous: str = "", carried: Sequence[str] = (),
 ) -> _Choice:
-    """Rerank off or failed is today's embedding ranking: floor, then top_k. On: the top
-    ``pool_size`` eligible documents (a skill's main file or one reference file) by their best
-    chunk, no floor, in one rerank call on their own text; each skill keeps its highest-relevance
-    document (ties keep embedding order). Jev off: the rerank floor and top_k in relevance order.
-    Jev on: one check of the top ``jev.candidates`` skills about *message* (what the human typed)
-    with *query* as the topic and *previous_assistant_message* as the answer it replies to; skills
-    clearing both floors, by the composite, then relevance, then name, up to top_k. A failed check
-    serves the Jev-off result. Excluded skills reach neither service; *excluded* maps each to the
-    stage that removed it.
+    """Rank the library for *message* (what the human typed) in two rounds of parallel requests.
 
-    *named* are skills whose bare name occurred in the message (see `_name_only_matches`). With
-    Jev answering, they join the same request (their best reranked document, else the main file)
-    and ``named`` in the result holds those clearing ``jev.min_score``; no rerank floor applies,
-    because the human typed the name. Whenever Jev does not answer, ``named`` is None and the
-    caller keeps every name match, as before.
+    1. The sweep asks Jev about every skill from its name, description and triggers, while the
+       query embedding scores every indexed file against the message after the end of *previous*,
+       the answer that it replies to.
+    2. The check asks Jev about the sweep's best ``jev.candidates`` skills, the index's best few
+       and every exact hit, this time with their text. Voyage rerank meanwhile picks the file of
+       each candidate that fits best.
 
-    *exact* are every exact hit (declared triggers and names; a superset of *named*). They join
-    the same Jev request only to be scored: ``exact`` in the result maps each one Jev answered to
-    (noul, the document it was shown), so the caller can sort exact and ranked skills by one
-    score. Declared-trigger hits stay unconditional whatever their noul.
+    The check orders the rows and its floor cuts them. Each stage that gives no answer leaves the
+    decision to the next best one: the sweep, then rerank over the embedding pool, then the
+    embedding. No failure raises, and with every stage down only exact hits remain. Only Jev can
+    tell a reply to *previous* from a change of topic, so without it the message ranks alone,
+    unless it is a bare approval: a task the human left is never recommended.
 
-    Each row carries the one score that ordered it, so skill_query and the injected lines report
-    the same number: the embedding score without a rerank, the rerank relevance without a Jev
-    answer, else the geometric mean of relevance and noul (measured to pick the same skills as
-    noul order at the default floors).
+    *excluded* maps a skill that must not be recommended to the stage that removed it. *hits* are
+    the exact hits and why each matched (see `_exact_hits`). A declared trigger stays whatever its
+    score. A hit on a bare name needs Jev's yes, unless Jev gave no answer. *carried* are the
+    skills whose text came with the message."""
+    query = f"{previous[-_CONTEXT_CHARS:]}\n\n{message}" if previous else message
+    queries = [query] if not previous or _approves(message) else [query, message]
+    exact = [name for name in hits if name not in excluded]
+    jev_key, sweep_status = _jev_credential(jev)
+    jev_status = sweep_status if sweep_status != "failed" else "skipped"
+    found: list[Scores] = []  # aligned to queries
+    retrieval, error, retrieval_ms = "skipped", None, 0.0
+    state = jev_state(message, previous, carried)
+    swept: list[JevCheck] = []
+    judged: dict[str, float] = {}  # skill -> the sweep's noul
+    reranked: RerankCheck | None = None
+    checking: Future[JevCheck] | None = None
+    rerank_ms = 0.0
+    client: httpx.Client | None = None
+    if jev_key or retrieve is not None:
+        try:
+            client = httpx.Client(timeout=jev.timeout)
+        except Exception as failure:  # a broken trust store or proxy setting fails here, before any request
+            logger.warning("skill providers unavailable: %s", type(failure).__name__)
+            error = f"No provider can be reached: {type(failure).__name__}"
+            sweep_status = "failed" if jev_key else sweep_status
+            retrieval = "failed" if retrieve is not None else retrieval
+    batches = sweep_batches([
+        (name, redact_known_values(question)) for name, question in snapshot.sweep if name not in excluded
+    ]) if client and jev_key else []
 
-    ``decisions`` holds every indexed skill's scores at each stage it reached and the stage that
-    decided it; ``reranked`` and ``check`` are the rerank and Jev exchanges whenever attempted."""
-    decisions = {
-        name: _Decision(name, score, document, excluded.get(name)) for name, score, document in scores.skills
-    }
-    eligible = [row for row in scores.skills if row[0] not in excluded]
-    passing = [row for row in eligible if row[1] >= min_score]
-    fallback = passing[:top_k]
-    unused = "skipped" if jev.enabled else "off"  # Jev never runs without a rerank
+    with client or nullcontext(), ThreadPoolExecutor(max(1, len(batches))) as pool:
 
-    def staged(names: Collection[str], floor: _Stage, kept: Sequence[str]) -> None:
-        """*names* stopped at *floor* unless they are among *kept*, the in-order survivors."""
-        for name in names:
-            decisions[name].stage = floor
-        for index, name in enumerate(kept):
+        def ask(asked: Mapping[str, object], questions: Sequence[str]) -> Future[JevCheck]:
+            assert client is not None  # only a lookup that reached Jev asks it anything
+            return pool.submit(ask_jev, client, asked, questions, api_key=jev_key, model=jev.model, timeout=jev.timeout)
+
+        parts = [ask(state, [question for _name, question in batch]) for batch in batches]
+        if client is not None and retrieve is not None:
+            started = time.monotonic()
+            try:
+                found, retrieval = retrieve(queries, client), "ok"
+            except SemanticUnavailable as failure:
+                retrieval, error = "failed", str(failure)
+                logger.warning("skill embedding failed: %s", error)
+            retrieval_ms = (time.monotonic() - started) * 1000
+        swept = [part.result() for part in parts]
+        for batch, answer in zip(batches, swept):
+            judged.update(zip((name for name, _question in batch), answer.nouls or ()))
+        failures = [answer.error for answer in swept if answer.nouls is None]
+        if failures:
+            sweep_status = "partial" if judged else "failed"
+            logger.warning("skill jev sweep failed: %s parts=%d/%d", failures[0], len(failures), len(swept))
+
+        if not judged:
+            query = queries[-1]
+        scores = (found[0] if judged else found[-1]) if found else Scores([], [])
+        indexed = [row for row in scores.skills if row[0] not in excluded]
+        files = {name: path for name, _score, path in indexed}
+        documents = [row for row in scores.documents if row[0] not in excluded]
+        if judged:
+            best = sorted((name for name in judged if name not in excluded), key=lambda name: (-judged[name], name))
+            ranked = list(dict.fromkeys(best[:jev.candidates] + [row[0] for row in indexed[:_INDEX_CANDIDATES]]))
+            asked = ranked + [name for name in exact if name not in ranked]
+            if asked:
+                skills = [_jev_skill(snapshot, name, files.get(name, "")) for name in asked]
+                checking = ask(*check_questions(state, skills, jev.doc_chars))
+            else:
+                jev_status = "skipped"
+            # Every candidate gets its best file into the pool before any gets a second one.
+            documents = [row for row in documents if row[0] in asked]
+            documents.sort(key=lambda row: files[row[0]] != row[1])
+        else:
+            ranked = [row[0] for row in indexed]
+            jev_status = "skipped" if jev_status == "ok" else jev_status
+        documents = documents[:rerank.pool_size]
+        if rerank.enabled and documents:
+            started = time.monotonic()
+            reranked = rerank_check(
+                clip_message(query),
+                [snapshot.passages[(name, path)].rerank_text(rerank.doc_chars) for name, path, _score in documents],
+                api_key=voyage_key, model=rerank.model, timeout=rerank.timeout, client=client,
+            )
+            rerank_ms = (time.monotonic() - started) * 1000
+        check = checking.result() if checking else None
+
+    relevance: dict[str, tuple[float, str]] = {}  # skill -> (relevance, its best file)
+    if reranked is not None and reranked.relevance is not None:
+        for (name, path, _score), value in sorted(zip(documents, reranked.relevance), key=lambda item: -item[1]):
+            relevance.setdefault(name, (value, path))
+        files.update((name, path) for name, (_value, path) in relevance.items())
+    if check is not None and check.nouls is None:
+        jev_status = "failed"
+        logger.warning("skill jev check failed: %s", check.error)
+
+    path: str
+    unreached: _Stage
+    below: _Stage
+    if check is not None and check.nouls is not None:
+        path, unreached, below, floor = "jev", "jev_candidates", "jev_floor", jev.min_score
+        values = dict(zip(asked, check.nouls))
+    elif judged:
+        path, unreached, below, floor = "sweep", "jev_candidates", "sweep_floor", max(_SWEEP_FLOOR, jev.min_score)
+        values = {name: judged[name] for name in asked if name in judged}
+    elif relevance:
+        path, unreached, below, floor = "rerank", "pool", "rerank_floor", rerank.min_score
+        values = {name: value for name, (value, _path) in relevance.items()}
+    elif found:
+        path, unreached, below, floor = "embedding", "retrieval_floor", "retrieval_floor", min_score
+        values = {name: score for name, score, _path in indexed}
+    else:
+        path, unreached, below, floor, values = "exact", "retrieval_floor", "retrieval_floor", 0.0, {}
+    passing = sorted(
+        (name for name in ranked if name in values and values[name] >= floor), key=lambda name: (-values[name], name),
+    )
+    by_jev = path in ("jev", "sweep")
+    decisions: dict[str, _Decision] = {}
+    if path != "exact":
+        for name in snapshot.descriptions:
+            decisions[name] = _Decision(name, excluded.get(name) or (below if name in values else unreached), sweep_noul=judged.get(name))
+        for name, score, document in scores.skills:
+            decisions[name].retrieval_score, decisions[name].retrieval_document = score, document
+        for name, (value, document) in relevance.items():
+            decisions[name].rerank_score, decisions[name].rerank_document = value, document
+        for index, name in enumerate(passing):
             decisions[name].stage = "selected" if index < top_k else "top_k"
-
-    if not rerank.enabled:
-        staged([row[0] for row in eligible], "retrieval_floor", [row[0] for row in passing])
-        return _Choice(fallback, "off", 0.0, 0, unused, 0.0, len(passing), decisions=decisions)
-    pool = [row for row in scores.documents if row[0] not in excluded][:rerank.pool_size]
-    if not pool:
-        return _Choice([], "skipped", 0.0, 0, unused, 0.0, decisions=decisions)
-    started = time.monotonic()
-    reranked = rerank_check(
-        query, [passages[(name, path)].rerank_text(rerank.doc_chars) for name, path, _score in pool],
-        api_key=voyage_key, model=rerank.model, timeout=rerank.timeout,
-    )
-    rerank_ms = (time.monotonic() - started) * 1000
-    if reranked.relevance is None:
-        staged([row[0] for row in eligible], "retrieval_floor", [row[0] for row in passing])
-        return _Choice(
-            fallback, "failed", rerank_ms, len(pool), unused, 0.0, len(passing), decisions=decisions, reranked=reranked,
-        )
-    best: dict[str, tuple[float, str, float]] = {}  # skill -> (relevance, document, embedding score)
-    for (name, path, score), value in sorted(zip(pool, reranked.relevance), key=lambda item: -item[1]):
-        best.setdefault(name, (value, path, score))
-    ranked = list(best.items())
-    for name, (value, path, _score) in ranked:
-        decisions[name].rerank_score, decisions[name].rerank_document = value, path
-    staged([row[0] for row in eligible if row[0] not in best], "pool", [])
-    cleared = [(name, value, path) for name, (value, path, _score) in ranked if value >= rerank.min_score]
-    relevant = cleared[:top_k]
-    if not jev.enabled:
-        staged(best.keys(), "rerank_floor", [row[0] for row in cleared])
-        return _Choice(
-            relevant, "ok", rerank_ms, len(pool), "off", 0.0, len(cleared), decisions=decisions, reranked=reranked,
-        )
-    if _secret_unset("TYPESAFE_AI_JEV_KEY"):
-        _warn_missing_credential("TYPESAFE_AI_JEV_KEY", "skipping the Jev check and serving the rerank result")
-        staged(best.keys(), "rerank_floor", [row[0] for row in cleared])
-        return _Choice(
-            relevant, "ok", rerank_ms, len(pool), "no_credential", 0.0, len(cleared),
-            decisions=decisions, reranked=reranked,
-        )
-    candidates = ranked[:jev.candidates]
-    checked_names = {name for name, _row in candidates}
-    extra: list[tuple[str, tuple[float, str, float]]] = []
-    for name in sorted((set(named) | set(exact)) - checked_names - excluded.keys()):
-        path = best[name][1] if name in best else ""
-        if (name, path) in passages:
-            extra.append((name, (0.0, path, 0.0)))
-    started = time.monotonic()
-    check = jev_check(
-        message, query,
-        [
-            {
-                "name": name, "description": passages[(name, path)].description,
-                "matched_file": path or "main skill file",
-                "matched_text": passages[(name, path)].body(jev.doc_chars),
-            }
-            for name, (_value, path, _score) in candidates + extra
-        ],
-        previous_assistant_message=previous_assistant_message,
-        credential=lambda: get_secret("TYPESAFE_AI_JEV_KEY", ""), model=jev.model, timeout=jev.timeout,
-    )
-    jev_ms = (time.monotonic() - started) * 1000
-    if check.nouls is None:
-        staged(best.keys(), "rerank_floor", [row[0] for row in cleared])
-        return _Choice(
-            relevant, "ok", rerank_ms, len(pool), "failed", jev_ms, len(cleared),
-            decisions=decisions, reranked=reranked, check=check,
-        )
-    answered = list(zip(candidates + extra, check.nouls))
-    for (name, _row), noul in answered:
-        decisions[name].jev_noul = noul
-    confirmed = frozenset(
-        name for (name, _row), noul in answered if name in named and noul >= jev.min_score
-    )
-    wanted = set(named) | set(exact)
-    exact_scores = {name: (noul, path) for (name, (_value, path, _score)), noul in answered if name in wanted}
-    staged([name for name, _row in ranked[jev.candidates:]], "jev_candidates", [])
-    for (name, (value, _path, _score)), noul in answered[:len(candidates)]:
-        decisions[name].stage = "rerank_floor" if value < rerank.min_score else "jev_floor"
-    checked = sorted(
-        (
-            (math.sqrt(value * noul), value, name, path)
-            for (name, (value, path, _score)), noul in answered[:len(candidates)]
-            if value >= rerank.min_score and noul >= jev.min_score
-        ),
-        key=lambda item: (-item[0], -item[1], item[2]),
-    )
-    rows = [(name, composite, path) for composite, _value, name, path in checked]
-    staged([], "jev_floor", [row[0] for row in rows])
+        if path == "jev":
+            for name, value in values.items():
+                decisions[name].jev_noul = value
     return _Choice(
-        rows[:top_k], "ok", rerank_ms, len(pool), "ok", jev_ms, len(rows), confirmed, exact_scores,
-        decisions, reranked, check,
+        rows=[(name, values[name], files.get(name, "")) for name in passing[:top_k]], path=path, query=query,
+        retrieval=retrieval, retrieval_ms=retrieval_ms,
+        sweep=sweep_status, sweep_ms=max((answer.ms for answer in swept), default=0.0),
+        jev=jev_status, jev_ms=check.ms if check else 0.0,
+        rerank="off" if not rerank.enabled else "skipped" if reranked is None else "failed" if reranked.relevance is None else "ok",
+        rerank_ms=rerank_ms, pool=len(documents) if reranked is not None else 0, passed=len(passing),
+        exact={name: (values[name], files.get(name, "")) for name in exact if name in values} if by_jev else {},
+        dropped=frozenset(
+            name for name in exact if by_jev and hits[name] == "name" and values.get(name, 1.0) < jev.min_score
+        ),
+        decisions=decisions, error=error, swept=swept, check=check, reranked=reranked,
     )
+
+
+def _jev_skill(snapshot: _Snapshot, name: str, path: str) -> JevSkill:
+    """*name* as the check reads it, with its best-matching file *path* when that is a reference."""
+    main = snapshot.passages[(name, "")]
+    reference = (redact_library(path), snapshot.passages[(name, path)].body) if path else None
+    return JevSkill(redact_library(name), redact_library(main.description), main.body, reference)
 
 
 def _reported(score: float) -> float:
@@ -1286,36 +1441,28 @@ class _Entry:
     document: str  # best-matching document; "" is the main skill file
 
 
-def _entries(
-    exact: Sequence[str], reasons: Mapping[str, str], choice: _Choice,
-) -> list[_Entry]:
-    """Exact and ranked skills in one list sorted by score, best first. A ranked skill keeps its
-    ranked score; an exact hit Jev scored gets its noul; an exact hit nobody scored (Jev off or
-    failed) has no score and leads, in library order, as before."""
+def _entries(hits: Mapping[str, str], choice: _Choice) -> list[_Entry]:
+    """Exact hits and ranked skills in one list sorted by score, best first. A ranked skill keeps
+    its ranked score and an exact hit gets Jev's. An exact hit that Jev never scored has no score
+    and leads, in library order."""
     ranked = {name: (score, document) for name, score, document in choice.rows}
-    scored = choice.exact or {}
     entries: list[_Entry] = []
-    for name in [*exact, *(name for name in ranked if name not in exact)]:
-        why = tuple(reason for reason in (reasons.get(name), "semantic" if name in ranked else None) if reason)
-        if name in ranked:
-            score, document = ranked[name]
-        elif name in scored:
-            score, document = scored[name]
-        else:
-            score, document = None, ""
+    for name in dict.fromkeys([*hits, *ranked]):
+        why = tuple(reason for reason in (hits.get(name), "semantic" if name in ranked else None) if reason)
+        score, document = ranked.get(name) or choice.exact.get(name) or (None, "")
         entries.append(_Entry(name, score, why, document))
-    order = {entry.name: index for index, entry in enumerate(entries)}
-    return sorted(entries, key=lambda entry: (entry.score is not None, -(entry.score or 0.0), order[entry.name]))
+    return sorted(entries, key=lambda entry: (entry.score is not None, -(entry.score or 0.0)))
 
 
 def _line(entry: _Entry, description: str, category: str) -> str:
-    """``- name (score 0.82, semantic, category): description`` then the exact load call."""
+    """``- name (score 0.82, semantic, category): description``, then the exact load calls: the
+    skill itself, and after it the reference file that fits the turn best."""
     parts = ([] if entry.score is None else [f"score {_reported(entry.score):.2f}"]) + list(entry.matched_by) + (
         [category] if category else []
     )
-    load = f"skill_view(name={json.dumps(entry.name)}" + (
-        f", file_path={json.dumps(entry.document, ensure_ascii=False)})" if entry.document else ")"
-    )
+    load = f"skill_view(name={json.dumps(entry.name)})"
+    if entry.document:
+        load += f", then skill_view(name={json.dumps(entry.name)}, file_path={json.dumps(entry.document, ensure_ascii=False)})"
     return f"- {entry.name} ({', '.join(parts)}): {description}\n  load: {load}"
 
 
@@ -1442,10 +1589,11 @@ def _register_stable_guard(ctx: PluginContext) -> None:
 
 def register(ctx: PluginContext) -> None:
     _register_stable_guard(ctx)
+
     def recommend_for_turn(
-        *, user_message: object, is_user_turn: bool = False, retrieval_query: object = None,
-        available_tools: frozenset[str] = frozenset(), parent_session_id: str = "",
-        session_id: str = "", turn_id: str = "", conversation_history: object = None, **kwargs: object,
+        *, user_message: object, is_user_turn: bool = False, available_tools: frozenset[str] = frozenset(),
+        parent_session_id: str = "", session_id: str = "", turn_id: str = "", conversation_history: object = None,
+        **kwargs: object,
     ) -> dict[str, str] | None:
         started = time.monotonic()
         if (
@@ -1454,39 +1602,18 @@ def register(ctx: PluginContext) -> None:
         ):
             return None
         from agent.memory_provider import is_trivial_prompt
-        from agent.retrieval_query import RetrievalQuery
 
         previous = _previous_assistant_message(conversation_history, session_id)
-        # Approval and its contextual query read what the human typed; the shared query below is
-        # still validated against the message exactly as native expansion received it.
-        human = _human_text(user_message)
+        typed, carried = _typed_text(user_message)
+        # A bracketed start can be the sender's name or a label the person typed. Only an approval,
+        # which is nothing but its phrase, is read without it.
+        human = _SENDER_TAG_RE.sub("", typed, count=1)
         approval = bool(previous) and _approves(human)
-        if is_trivial_prompt(user_message) and not approval:
+        if is_trivial_prompt(typed) and not approval:
             return None  # a bare acknowledgement, with no proposal before it or declining one, asks for nothing
-        source, state = user_message, "absent"
-        if isinstance(retrieval_query, RetrievalQuery):
-            if retrieval_query.session_id != session_id:
-                state = "rejected:session"
-            elif retrieval_query.turn_id != turn_id:
-                state = "rejected:turn"
-            elif retrieval_query.original != user_message:
-                state = "rejected:original"
-            else:
-                source, state = retrieval_query.query, "shared"
-        elif retrieval_query is not None:
-            state = "rejected:type"
-        origin = "shared" if state == "shared" else "contextual" if approval else "message"
-        if origin == "contextual":
-            # An approval names no task: without shared expansion (which skips trivial prompts), the
-            # answer it approves is the retrieval query. Any other message retrieves on its own
-            # text, so a rejection or a change of topic never retrieves the task it leaves.
-            source = f"{previous}\n{human}"
-        # What the human typed is redacted like the previous answer before any provider sees it.
-        source, message = _redact(source), _redact(_current_message(user_message))
         # Turns never discover the library or refresh the index: after a skill write either can
         # take seconds, and background review writes nearly every turn. They serve the worker's
-        # last published snapshot, even if the library has changed since; the query embedding is
-        # the only provider call.
+        # last published snapshot, even if the library has changed since.
         snapshot = _SNAPSHOTS.get(hermes_home_key())
         waited_ms = 0.0
         rerank, jev = _rerank_settings(ctx), _jev_settings(ctx)
@@ -1494,9 +1621,8 @@ def register(ctx: PluginContext) -> None:
             from hermes_cli.plugins import _resolve_hook_callback_timeout
 
             timeout = _resolve_hook_callback_timeout()
-            services = SemanticConfig.query_timeout
-            if rerank.enabled:
-                services += rerank.timeout + (jev.timeout if jev.enabled else 0)
+            judge = jev.timeout if jev.enabled else 0.0
+            services = max(SemanticConfig.query_timeout, judge) + max(rerank.timeout if rerank.enabled else 0.0, judge)
             remaining = timeout - services - (time.monotonic() - started)
             waiting = time.monotonic()
             if timeout == 0 or remaining > 0:
@@ -1511,128 +1637,94 @@ def register(ctx: PluginContext) -> None:
             logger.info("skill_recommendation session=%s turn=%s skipped reason=%s waited_ms=%.1f",
                         session_id, turn_id, reason, waited_ms)
             return None
-        count = 0
+        # What the human typed is redacted like the previous answer before any provider sees it.
+        message = redact(human if approval else typed)
+        min_score, top_k = _scoring(ctx)
+        embedding_requests = 0
 
         def counted() -> None:
-            nonlocal count
-            count += 1
+            nonlocal embedding_requests
+            embedding_requests += 1
 
-        min_score, top_k = _scoring(ctx)
-        # The receipt's retrieval stage, kept from the first attempt so a failed turn records what
-        # was asked (the exact query and model) and what went wrong, never only a log line.
-        retrieval: dict[str, object] = {
-            "status": "pending", "error": None, "state": state, "source": origin, "query": source,
-            "model": snapshot.generation.model if snapshot.generation else None, "min_score": min_score, "top_k": top_k,
-            "embedding_requests": 0, "ms": 0.0,
-        }
+        def keep(choice: _Choice | None, failure: Mapping[str, str] | None) -> None:
+            """Store this turn's receipt: every skill's scores and each exchange as transmitted."""
 
-        def exchange(check: RerankCheck | JevCheck | None) -> dict[str, object]:
-            """A service exchange as transmitted, or its absence (nothing sent)."""
-            return {
-                "request": check.request if check else None, "attempts": check.attempts if check else 0,
-                "http_status": check.http_status if check else None, "response": check.response if check else None,
-                "error": check.error if check else None,
-            }
+            def exchange(sent: RerankCheck | JevCheck | None) -> dict[str, object]:
+                return {
+                    "request": sent.request if sent else None, "attempts": sent.attempts if sent else 0,
+                    "http_status": sent.http_status if sent else None, "response": sent.response if sent else None,
+                    "error": sent.error if sent else None,
+                }
 
-        def store(choice: _Choice | None, failure: Mapping[str, str] | None, skills: Sequence[_Decision]) -> str:
-            """Write this turn's receipt; ``written`` or ``failed`` (warned, the turn goes on)."""
-            retrieval["embedding_requests"] = count
-            check = choice.check if choice else None
-            record = {
-                "session_id": session_id, "turn_id": turn_id, "time": time.time(),
-                "message": message, "previous_assistant_message": previous,
-                # The ranking that served the turn, and the failed stage it fell back from.
-                "path": None if choice is None else "jev" if choice.jev == "ok" else "rerank" if choice.rerank == "ok"
-                else "embedding" if retrieval["status"] == "ok" else "exact",
-                "fallback": None if choice is None else "rerank_failed" if choice.rerank == "failed" else "jev_failed" if choice.jev == "failed" else None,
-                "failure": failure,
-                "retrieval": retrieval,
-                "rerank": {
-                    "status": choice.rerank if choice else "skipped" if rerank.enabled else "off",
-                    **asdict(rerank), "pool": choice.pool if choice else 0, "ms": choice.rerank_ms if choice else 0.0,
-                    **exchange(choice.reranked if choice else None),
-                },
+            _keep_receipt(get_hermes_home(), {
+                "session_id": session_id, "turn_id": turn_id, "time": time.time(), "ms": (time.monotonic() - started) * 1000,
+                "message": message, "previous_assistant_message": previous, "carried_skills": carried,
+                "path": choice.path if choice else None, "failure": failure,
+                "retrieval": {
+                    "status": choice.retrieval, "error": choice.error, "query": choice.query, "ms": choice.retrieval_ms,
+                    "model": snapshot.generation.model if snapshot.generation else None, "min_score": min_score,
+                    "top_k": top_k, "embedding_requests": embedding_requests,
+                } if choice else None,
+                # The sweep's questions are the library's own names and descriptions, so its scores
+                # stand in the skill rows and the bodies are not stored.
+                "sweep": {
+                    "status": choice.sweep, "ms": choice.sweep_ms,
+                    "requests": [
+                        {"http_status": sent.http_status, "attempts": sent.attempts, "error": sent.error, "usage": sent.usage, "ms": sent.ms}
+                        for sent in choice.swept
+                    ],
+                } if choice else None,
                 "jev": {
-                    "status": choice.jev if choice else "skipped" if jev.enabled else "off",
-                    **asdict(jev), "ms": choice.jev_ms if choice else 0.0, "revision": JEV_REVISION,
-                    **exchange(check), "usage": check.usage if check else None,
-                    # No provider reply carries a charge and no price source is configured here, so
-                    # the cost of a turn is recorded as unknown rather than estimated.
-                    "cost": None,
-                },
-                "skills": [asdict(decision) for decision in skills],
-                "ms": (time.monotonic() - started) * 1000,
-            }
-            try:
-                _write_receipt(get_hermes_home(), record)
-            except OSError as error:
-                logger.warning("skill_recommendation receipt_failed: %s", type(error).__name__)
-                return "failed"
-            return "written"
+                    **asdict(jev), "status": choice.jev, "ms": choice.jev_ms, "revision": JEV_REVISION,
+                    **exchange(choice.check), "usage": choice.check.usage if choice.check else None,
+                } if choice else None,
+                "rerank": {
+                    **asdict(rerank), "status": choice.rerank, "pool": choice.pool, "ms": choice.rerank_ms,
+                    **exchange(choice.reranked),
+                } if choice else None,
+            }, choice.decisions.values() if choice else ())
 
-        stage, scored = "retrieval", None
-        retrieval_started = time.monotonic()
         try:
-            key = get_secret("VOYAGE_AI_API_KEY", "")
-            if not isinstance(key, str):
-                raise ValueError("Voyage credential must be a string")
-            if key and snapshot.generation is not None:
-                scored = rank(
-                    source, snapshot.generation, _unfiltered(key, snapshot.generation.model),
-                    on_embedding_request=counted,
-                )
-                retrieval.update(status="ok", ms=(time.monotonic() - retrieval_started) * 1000)
-            else:
-                # No query embedding is possible: serve exact triggers rather than lose the turn's
-                # recommendations. A key added after startup ranks again once the worker indexes.
-                if not key:
-                    _voyage_missing()
-                retrieval.update(status="skipped", error="no_credential" if not key else "no_index")
-            stage = "selection"
-            # Anti-triggers and the Jev check read only what the human typed, never the expanded
-            # retrieval query.
-            anti = _anti_triggered(snapshot.anti_triggers, user_message)
-            loaded = _loaded_skills(conversation_history) & snapshot.descriptions.keys()
+            # A key added after startup ranks by text once the worker has indexed the library.
+            key, retrieve = _retriever(snapshot, counted)
+            anti = _anti_triggered(snapshot.anti_triggers, typed)
+            loaded = (_loaded_skills(conversation_history) | set(carried)) & snapshot.descriptions.keys()
             excluded: dict[str, _Stage] = {**dict.fromkeys(loaded, "loaded"), **dict.fromkeys(anti, "anti")}
-            exact = [
-                row["name"] for row in _exact_matches(snapshot.triggers, user_message)
-                if row["name"] not in excluded
-            ]
-            named = _name_only_matches(snapshot.triggers, user_message) & set(exact)
-            reasons = _matched_by(snapshot.triggers, user_message)
-            choice = _exact_only(rerank, jev) if scored is None else _choose(
-                scored, excluded, min_score, top_k, rerank, jev,
-                snapshot.passages, source, message, key,
-                previous_assistant_message=previous, named=named, exact=exact,
+            hits = _exact_hits(snapshot.triggers, typed)
+            choice = _choose(
+                snapshot, retrieve, key, message, excluded, hits, min_score, top_k, rerank, jev,
+                previous=previous, carried=carried,
             )
         except Exception as error:
-            if stage == "retrieval":
-                retrieval.update(
-                    status="failed", error=type(error).__name__, ms=(time.monotonic() - retrieval_started) * 1000,
-                )
-            receipt = store(
-                None, {"stage": stage, "error": type(error).__name__},
-                [] if scored is None else [_Decision(name, score, path) for name, score, path in scored.skills],
-            )
-            logger.warning("skill recommendation failed: %s stage=%s receipt=%s", type(error).__name__, stage, receipt)
+            keep(None, {"stage": "selection", "error": type(error).__name__})
+            logger.warning("skill recommendation failed: %s stage=selection", type(error).__name__)
             return None
-        dropped = named - choice.named if choice.named is not None else set()
-        exact = [name for name in exact if name not in dropped]
-        ranked = _entries(exact, reasons, choice)
+        failed = choice.path == "exact" and "failed" in (choice.retrieval, choice.sweep)
+        if failed:
+            logger.warning("skill recommendation failed: no ranking stage answered")
+        entries = _entries({name: why for name, why in hits.items() if name not in excluded and name not in choice.dropped}, choice)
         # The worker discovered the snapshot outside any session, so it cannot know this turn's
         # platform. Native eligibility, read here in the turn's context, drops what skill_view
         # would refuse on this platform.
-        shown = [entry for entry in ranked if not _is_skill_disabled(entry.name)]
-        shown_names, ranked_names = {entry.name for entry in shown}, {entry.name for entry in ranked}
-        for decision in choice.decisions.values():
-            if decision.skill in shown_names:
+        shown = [entry for entry in entries if not _is_skill_disabled(entry.name)]
+        shown_names, entry_names = {entry.name for entry in shown}, {entry.name for entry in entries}
+        for name, decision in choice.decisions.items():
+            if name in shown_names:
                 decision.stage = "recommended"
-            elif decision.skill in ranked_names:
+            elif name in entry_names:
                 decision.stage = "disabled"
-            elif decision.skill in dropped:
+            elif name in choice.dropped:
                 decision.stage = "name_dropped"
-        receipt = store(choice, None, list(choice.decisions.values()))
-        logger.info("skill_recommendation session=%s turn=%s retrieval_query=%s query_source=%s exact=%d semantic=%d disabled=%d anti=%d loaded=%d rerank=%s rerank_ms=%.1f pool=%d jev=%s jev_ms=%.1f passed=%d name_dropped=%d embedding_requests=%d snapshot_age_s=%.1f waited_ms=%.1f receipt=%s ms=%.1f", session_id, turn_id, state, origin, len(exact), len(choice.rows), len(ranked) - len(shown), len(anti), len(loaded), choice.rerank, choice.rerank_ms, choice.pool, choice.jev, choice.jev_ms, choice.passed, len(dropped), count, max(0.0, time.monotonic() - snapshot.published), waited_ms, receipt, (time.monotonic() - started) * 1000)
+        logger.info(
+            "skill_recommendation session=%s turn=%s path=%s exact=%d semantic=%d disabled=%d anti=%d loaded=%d "
+            "embed_ms=%.1f sweep=%s sweep_ms=%.1f jev=%s jev_ms=%.1f rerank=%s rerank_ms=%.1f pool=%d passed=%d "
+            "name_dropped=%d embedding_requests=%d snapshot_age_s=%.1f waited_ms=%.1f ms=%.1f",
+            session_id, turn_id, choice.path, len(hits.keys() - excluded.keys() - choice.dropped), len(choice.rows),
+            len(entries) - len(shown), len(anti), len(loaded), choice.retrieval_ms, choice.sweep, choice.sweep_ms,
+            choice.jev, choice.jev_ms, choice.rerank, choice.rerank_ms, choice.pool, choice.passed, len(choice.dropped),
+            embedding_requests, max(0.0, time.monotonic() - snapshot.published), waited_ms, (time.monotonic() - started) * 1000,
+        )
+        keep(choice, {"stage": "retrieval", "error": "no ranking stage answered"} if failed else None)
         if not shown:
             return None
         categories = {item.name: item.category for item in snapshot.candidates}
@@ -1644,7 +1736,7 @@ def register(ctx: PluginContext) -> None:
     def query_snapshot() -> _Snapshot | None:
         """The published snapshot skill_query may serve, or None to validate inline. With refresh
         off the snapshot is frozen until restart, and the worker resolves no session-bound project
-        skills, so either case keeps today's query-time discovery."""
+        skills, so either case keeps query-time discovery."""
         from agent.skill_utils import get_project_skills_dirs
 
         if _setting(ctx, "refresh.enabled", True) is False:
@@ -1654,203 +1746,90 @@ def register(ctx: PluginContext) -> None:
             return None
         return snapshot
 
-    def query_from_snapshot(query: str, outgoing: str, snapshot: _Snapshot) -> str:
-        """skill_query ranked exactly as a turn ranks: no discovery, and the query embedding is the
-        only embedding request (rerank and Jev still run per query when enabled), so it may miss a
-        skill edit until the worker's next refresh. ``"snapshot"`` says so;
-        ``"fresh"`` stays reserved for answers validated at query time. *outgoing* is the redacted
-        *query* that every provider request carries."""
-        failure = _DISCOVERY_ERRORS.get(hermes_home_key())
-        if failure is not None:
-            return json.dumps(
-                {"success": False, "exact": [], "semantic": [], "semantic_status": "discovery_failed", "error": failure},
-                ensure_ascii=False,
-            )
+    def answer(
+        query: str, snapshot: _Snapshot, retrieve: _Retrieve | None, voyage_key: str, source: str,
+    ) -> dict[str, object]:
+        """skill_query's reply, ranked exactly as a turn ranks. Providers get the query redacted
+        like a turn's message; exact and anti-trigger matching keep the original text."""
         anti = _anti_triggered(snapshot.anti_triggers, query)
-        exact = [row for row in _exact_matches(snapshot.triggers, query) if row["name"] not in anti]
-        named = _name_only_matches(snapshot.triggers, query) & {row["name"] for row in exact}
-        reasons = _matched_by(snapshot.triggers, query)
-        key = get_secret("VOYAGE_AI_API_KEY", "")
-        if not isinstance(key, str):
-            raise ValueError("Voyage credential must be a string")
         min_score, top_k = _scoring(ctx)
-        rerank, jev = _rerank_settings(ctx), _jev_settings(ctx)
-        if not key or snapshot.generation is None:
-            if not key:
-                _voyage_missing()
-            choice, status = _exact_only(rerank, jev), "exact_only"
-        else:
-            try:
-                scored = rank(outgoing, snapshot.generation, _unfiltered(key, snapshot.generation.model))
-            except SemanticUnavailable as exc:
-                return json.dumps(
-                    {
-                        "success": False,
-                        "exact": [row for row in exact if not _is_skill_disabled(row["name"])],
-                        "semantic": [],
-                        "semantic_status": "unavailable",
-                        "error": str(exc),
-                    },
-                    ensure_ascii=False,
-                )
-            choice, status = _choose(
-                scored, dict.fromkeys(anti, "anti"), min_score, top_k, rerank, jev,
-                snapshot.passages, outgoing, outgoing, key, previous_assistant_message="", named=named,
-                exact=[row["name"] for row in exact],
-            ), "snapshot"
-        exact_scores = choice.exact or {}
-        dropped = named - choice.named if choice.named is not None else set()
-        exact = [row for row in exact if row["name"] not in dropped]
+        hits = _exact_hits(snapshot.triggers, query)
+        choice = _choose(
+            snapshot, retrieve, voyage_key, redact(query), dict.fromkeys(anti, "anti"), hits, min_score, top_k,
+            _rerank_settings(ctx), _jev_settings(ctx),
+        )
         # The worker discovered the snapshot outside this call's context; native eligibility, read
         # here, drops what skill_view would refuse to the caller, as turns do before injecting.
-        shown_exact = [row for row in exact if not _is_skill_disabled(row["name"])]
+        exact = [name for name in hits if name not in anti and name not in choice.dropped]
+        shown_exact = [name for name in exact if not _is_skill_disabled(name)]
         semantic = [row for row in choice.rows if not _is_skill_disabled(row[0])]
-        disabled = len(exact) - len(shown_exact) + len(choice.rows) - len(semantic)
-        logger.info("skill_query source=snapshot semantic=%d anti=%d disabled=%d rerank=%s rerank_ms=%.1f pool=%d jev=%s jev_ms=%.1f passed=%d name_dropped=%d snapshot_age_s=%.1f", len(semantic), len(anti), disabled, choice.rerank, choice.rerank_ms, choice.pool, choice.jev, choice.jev_ms, choice.passed, len(dropped), max(0.0, time.monotonic() - snapshot.published))
+        logger.info(
+            "skill_query source=%s path=%s semantic=%d anti=%d disabled=%d embed_ms=%.1f sweep=%s sweep_ms=%.1f jev=%s "
+            "jev_ms=%.1f rerank=%s rerank_ms=%.1f pool=%d passed=%d name_dropped=%d%s",
+            "inline" if source == "fresh" else source, choice.path, len(semantic), len(anti), len(exact) - len(shown_exact) + len(choice.rows) - len(semantic),
+            choice.retrieval_ms, choice.sweep, choice.sweep_ms, choice.jev, choice.jev_ms, choice.rerank, choice.rerank_ms,
+            choice.pool, choice.passed, len(choice.dropped),
+            f" snapshot_age_s={max(0.0, time.monotonic() - snapshot.published):.1f}" if source == "snapshot" else "",
+        )
         categories = {item.name: item.category for item in snapshot.candidates}
-        exact_rows = []
-        for row in shown_exact:
-            name = row["name"]
-            extra: dict[str, object] = {"category": categories[name], "matched_by": reasons[name]}
-            if name in exact_scores:
-                noul, document = exact_scores[name]
-                extra.update(score=_reported(noul), match=_match(document))
-            exact_rows.append({**row, **extra})
-        exact_rows.sort(key=lambda row: ("score" in row, -float(row.get("score", 0.0))))
+
+        def row(name: str, matched_by: str, score: float | None, document: str) -> dict[str, object]:
+            scored = {} if score is None else {"score": _reported(score), "match": _match(document)}
+            return {
+                "name": name, "description": snapshot.descriptions[name], **scored,
+                "category": categories[name], "matched_by": matched_by,
+            }
+
+        exact_rows = [row(name, hits[name], *choice.exact.get(name, (None, ""))) for name in shown_exact]
+        exact_rows.sort(key=lambda item: ("score" in item, -float(cast(float, item.get("score", 0.0)))))
+        unavailable = choice.path == "exact" and choice.error is not None
+        return {
+            "success": not unavailable,
+            "exact": exact_rows,
+            "semantic": [row(name, "semantic", score, document) for name, score, document in semantic],
+            "semantic_status": "unavailable" if unavailable else "exact_only" if choice.path == "exact" else source,
+            **({"error": choice.error} if unavailable else {}),
+        }
+
+    def refused(status: str, error: str) -> str:
         return json.dumps(
-            {
-                "success": True,
-                "exact": exact_rows,
-                "semantic": [
-                    {"name": name, "description": snapshot.descriptions[name], "score": _reported(score),
-                     "match": _match(document), "category": categories[name], "matched_by": "semantic"}
-                    for name, score, document in semantic
-                ],
-                "semantic_status": status,
-            },
-            ensure_ascii=False,
+            {"success": False, "exact": [], "semantic": [], "semantic_status": status, "error": error}, ensure_ascii=False,
         )
 
     def skill_query(arguments: Mapping[str, object], **kwargs: object) -> str:
         query = arguments.get("query")
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must be a nonempty string")
-        # Providers get the query redacted like a turn's message; exact and anti-trigger matching
-        # keep the original text.
-        outgoing = _redact(query)
         snapshot = query_snapshot()
         if snapshot is not None:
-            return query_from_snapshot(query, outgoing, snapshot)
+            # No discovery, and only the query is embedded, so the answer may miss a skill edit
+            # until the worker's next refresh. "snapshot" says so; "fresh" stays reserved for
+            # answers validated at query time.
+            failure = _DISCOVERY_ERRORS.get(hermes_home_key())
+            if failure is not None:
+                return refused("discovery_failed", failure)
+            key, retrieve = _retriever(snapshot)
+            return json.dumps(answer(query, snapshot, retrieve, key, "snapshot"), ensure_ascii=False)
         try:
             candidates = _candidates()
         except SkillDiscoveryFailed as exc:
-            return json.dumps(
-                {
-                    "success": False,
-                    "exact": [],
-                    "semantic": [],
-                    "semantic_status": "discovery_failed",
-                    "error": str(exc),
-                },
-                ensure_ascii=False,
-            )
-        anti = _anti_triggered(_anti_index(candidates), query)
-        exact = [row for row in _exact_matches(_compiled_triggers(candidates), query) if row["name"] not in anti]
-        named = _name_only_matches(_compiled_triggers(candidates), query) & {row["name"] for row in exact}
-        reasons = _matched_by(_compiled_triggers(candidates), query)
-        exact_scores: Mapping[str, tuple[float, str]] = {}
-        model = _setting(ctx, "semantic.model", "voyage-4-large")
-        key = get_secret("VOYAGE_AI_API_KEY", "")
+            return refused("discovery_failed", str(exc))
+        model, key = _setting(ctx, "semantic.model", "voyage-4-large"), _voyage_key()
         if not isinstance(model, str) or not model:
             raise ValueError("semantic.model must be a nonempty string")
-        if not isinstance(key, str):
-            raise ValueError("Voyage credential must be a string")
-        min_score, top_k = _scoring(ctx)
-        error: str | None = None
-        semantic: _Ranked = []
-        status = "fresh" if key else "exact_only"
-        scored: Scores | None = None
-        if not key:
-            _voyage_missing()
-        else:
-            try:
-                scored = recommendations(
-                    outgoing,
-                    candidates,
-                    _index_path(get_hermes_home(), _library_state()[0][1]),
-                    _unfiltered(key, model),
-                )
-            except SemanticUnavailable as exc:
-                error = str(exc)
-        if scored is not None:
-            # Reranking and the Jev check are semantic transport too, so they run before the
-            # eligibility re-check below. The query argument is both the message and the topic.
-            choice = _choose(
-                scored, dict.fromkeys(anti, "anti"), min_score, top_k, _rerank_settings(ctx), _jev_settings(ctx),
-                _passages(candidates), outgoing, outgoing, key, previous_assistant_message="", named=named,
-                exact=[row["name"] for row in exact],
-            )
-            semantic = choice.rows
-            exact_scores = choice.exact or {}
-            dropped = named - choice.named if choice.named is not None else set()
-            exact = [row for row in exact if row["name"] not in dropped]
-            logger.info("skill_query source=inline semantic=%d anti=%d rerank=%s rerank_ms=%.1f pool=%d jev=%s jev_ms=%.1f passed=%d name_dropped=%d", len(semantic), len(anti), choice.rerank, choice.rerank_ms, choice.pool, choice.jev, choice.jev_ms, choice.passed, len(dropped))
+        index = _index_path(get_hermes_home(), _library_state()[0][1])
+
+        def retrieve_inline(queries: Sequence[str], client: httpx.Client) -> list[Scores]:
+            return [recommendations(text, candidates, index, _unfiltered(key, model)) for text in queries]
+
+        reply = answer(query, _snapshot(candidates, None), retrieve_inline if key else None, key, "fresh")
         try:
             refreshed = _candidates()
         except SkillDiscoveryFailed as exc:
-            return json.dumps(
-                {
-                    "success": False,
-                    "exact": [],
-                    "semantic": [],
-                    "semantic_status": "discovery_failed",
-                    "error": str(exc),
-                },
-                ensure_ascii=False,
-            )
+            return refused("discovery_failed", str(exc))
         if candidates != refreshed:
-            return json.dumps({
-                "success": False,
-                "exact": [],
-                "semantic": [],
-                "semantic_status": "stale",
-                "error": "Skill eligibility changed during query; retry explicitly",
-            })
-        if error is not None:
-            return json.dumps(
-                {
-                    "success": False,
-                    "exact": exact,
-                    "semantic": [],
-                    "semantic_status": "unavailable",
-                    "error": error,
-                },
-                ensure_ascii=False,
-            )
-        descriptions = {item.name: item.description for item in refreshed}
-        categories = {item.name: item.category for item in refreshed}
-        exact_rows = []
-        for row in exact:
-            name = row["name"]
-            extra: dict[str, object] = {"category": categories[name], "matched_by": reasons[name]}
-            if name in exact_scores:
-                noul, document = exact_scores[name]
-                extra.update(score=_reported(noul), match=_match(document))
-            exact_rows.append({**row, **extra})
-        exact_rows.sort(key=lambda row: ("score" in row, -float(row.get("score", 0.0))))
-        return json.dumps(
-            {
-                "success": True,
-                "exact": exact_rows,
-                "semantic": [
-                    {"name": name, "description": descriptions[name], "score": _reported(score),
-                     "match": _match(document), "category": categories[name], "matched_by": "semantic"}
-                    for name, score, document in semantic
-                ],
-                "semantic_status": status,
-            },
-            ensure_ascii=False,
-        )
+            return refused("stale", "Skill eligibility changed during query; retry explicitly")
+        return json.dumps(reply, ensure_ascii=False)
 
     ctx.register_tool(
         "skill_query",
@@ -1970,11 +1949,7 @@ class _Refresher:
             current is not None and current.candidates is candidates and current.generation is generation
         ):
             return
-        snapshot = _Snapshot(
-            candidates, _compiled_triggers(candidates), generation, time.monotonic(),
-            _passages(candidates), {item.name: item.description for item in candidates},
-            _anti_index(candidates),
-        )
+        snapshot = _snapshot(candidates, generation)
         # Unload and publication serialize so a stopped worker cannot publish after refusal.
         with self.publication_lock:
             if self.stop.is_set():
@@ -2106,8 +2081,6 @@ def _start_refresher(ctx: PluginContext) -> _Refresher:
     is context-local). ``refresh.enabled: false`` keeps only the one-shot startup warm-up, so turn
     recommendations stay frozen at what it published (none when the stored index did not match the
     library) until the process restarts."""
-    import contextvars
-
     worker = _Refresher(ctx)
     _REFRESHERS.append(worker)
     enabled = _setting(ctx, "refresh.enabled", True) is not False
