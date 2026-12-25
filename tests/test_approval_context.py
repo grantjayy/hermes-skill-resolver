@@ -179,36 +179,40 @@ class ApprovalContextTests(unittest.TestCase):
 
     def test_a_wrapped_skill_invocation_is_read_like_a_bare_one(self) -> None:
         # The gateway puts the sender and the channel backfill in front of the skill text, and a
-        # channel can auto-load a skill in front of an invoked one.
+        # channel can auto-load a skill in front of invoked ones.
         from types import SimpleNamespace
 
-        from agent.skill_commands import build_skill_invocation_message
+        from agent.skill_commands import build_skill_invocation_message, build_stacked_skill_invocation_message
         from gateway.run import GatewayRunner
 
         task = "check today's weather"
-        self.wire.nouls.update({"weather-report": 0.9, "codex-pooler": 0.95, "release-gate": 0.95})
-        for name, sender, backfill, auto in (
-            ("bare", None, None, False), ("sender", "Bob", None, False), ("backfill", None, BACKFILL, False),
-            ("both", "Bob", BACKFILL, False), ("auto-loaded", None, None, True), ("everything", "Bob", BACKFILL, True),
-        ):
-            with self.subTest(name), self.profile.active():
-                message = build_skill_invocation_message("/codex-pooler", task)
-                self.assertIn("Read the pooler logs.", message)
-                if auto:
-                    event = SimpleNamespace(text=message)
-                    GatewayRunner._hmwa_auto_load_skills(SimpleNamespace(), event, "release-gate", "chat", "session")
-                    message = event.text
-                message = gateway_message(message, sender=sender, backfill=backfill)
-                carried = ["release-gate", "codex-pooler"] if auto else ["codex-pooler"]
-                shown = ["weather-report"] if auto else ["release-gate", "weather-report"]
-                later = [{"role": "user", "content": message}, {"role": "assistant", "content": "It rains."}]
-                self.wire.embeddings.clear()
+        self.wire.nouls.update({"weather-report": 0.9, "codex-pooler": 0.95, "gmail-thread-watch": 0.96, "release-gate": 0.97})
+        for invoked in (["codex-pooler"], ["codex-pooler", "gmail-thread-watch"]):
+            for name, sender, backfill, auto in (
+                ("bare", None, None, False), ("sender", "Bob", None, False), ("backfill", None, BACKFILL, False),
+                ("both", "Bob", BACKFILL, False), ("auto-loaded", None, None, True), ("everything", "Bob", BACKFILL, True),
+            ):
+                with self.subTest(name, invoked=len(invoked)), self.profile.active():
+                    if len(invoked) == 1:
+                        message = build_skill_invocation_message("/codex-pooler", task)
+                    else:
+                        [message, *_rest] = build_stacked_skill_invocation_message([f"/{skill}" for skill in invoked], task)
+                    self.assertIn("Read the pooler logs.", message)
+                    if auto:
+                        event = SimpleNamespace(text=message)
+                        GatewayRunner._hmwa_auto_load_skills(SimpleNamespace(), event, "release-gate", "chat", "session")
+                        message = event.text
+                    message = gateway_message(message, sender=sender, backfill=backfill)
+                    carried = ["release-gate", *invoked] if auto else invoked
+                    shown = [skill for skill in ("release-gate", "gmail-thread-watch", "weather-report") if skill not in carried]
+                    later = [{"role": "user", "content": message}, {"role": "assistant", "content": "It rains."}]
+                    self.wire.embeddings.clear()
 
-                self.assertEqual(recommended(self.profile.turn(message)), shown)
-                self.assertEqual(self.wire.embeddings, [[task]])
-                self.assertEqual((self.jev_state(-1)["message"], self.jev_state(-1)["already_loaded"]), (task, carried))
-                self.assertNotIn("BACKFILL_SENTINEL", self.wire.bodies())
-                self.assertEqual(recommended(self.profile.turn("and tomorrow?", history=later)), shown)
+                    self.assertEqual(recommended(self.profile.turn(message)), shown)
+                    self.assertEqual(self.wire.embeddings, [[task]])
+                    self.assertEqual((self.jev_state(-1)["message"], self.jev_state(-1)["already_loaded"]), (task, carried))
+                    self.assertNotIn("BACKFILL_SENTINEL", self.wire.bodies())
+                    self.assertEqual(recommended(self.profile.turn("and tomorrow?", history=later)), shown)
 
     def test_a_label_the_person_typed_stays_in_the_message(self) -> None:
         # It looks like the tag the gateway puts in front of a sender's message.
@@ -220,6 +224,16 @@ class ApprovalContextTests(unittest.TestCase):
         self.assertIn("- codex-pooler (score 0.90, name, semantic)", context)
         self.assertEqual(self.jev_state()["message"], message)
         self.assertEqual(self.wire.embeddings, [[message]])
+
+    def test_a_tagged_acknowledgement_asks_nothing_and_a_label_still_asks_for_its_skill(self) -> None:
+        done = proposal_history("The report is complete. Nothing else remains.")
+        for text in ("Thanks", "No"):
+            with self.subTest(text):
+                self.assertEqual(self.profile.turn(gateway_message(text, sender="Bob"), history=done), "")
+                self.assertEqual(self.wire.bodies(), "[[], [], [], []]")
+
+        self.wire.nouls["codex-pooler"] = 0.9
+        self.assertEqual(recommended(self.profile.turn("[codex-pooler] thanks", history=done)), ["codex-pooler"])
 
     def test_trivial_message_without_a_previous_answer_is_skipped(self) -> None:
         context = self.profile.turn("Yes")

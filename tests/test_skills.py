@@ -3885,6 +3885,14 @@ def test_each_injected_line_shows_its_score_match_reason_category_and_load_calls
 # --- Skills that Hermes put in the message ------------------------------------------------------
 
 
+def _save_bundle(home: Path) -> None:
+    """/release loads alpha and bravo together."""
+    (home / "skill-bundles").mkdir(exist_ok=True)
+    (home / "skill-bundles/release.yaml").write_text(
+        "name: release\nskills: [alpha, bravo]\ninstruction: Ship with care.\n"
+    )
+
+
 def _carrying_message(kind: str, task: str) -> str:
     """*task* behind alpha's whole text, built by the native code for each way Hermes does that."""
     from types import SimpleNamespace
@@ -3911,9 +3919,7 @@ def _carrying_message(kind: str, task: str) -> str:
     else:  # /release <task>, a saved bundle
         from hermes_constants import get_hermes_home
 
-        bundles = get_hermes_home() / "skill-bundles"
-        bundles.mkdir(exist_ok=True)
-        (bundles / "release.yaml").write_text("name: release\nskills: [alpha, bravo]\ninstruction: Ship with care.\n")
+        _save_bundle(get_hermes_home())
         built = build_bundle_invocation_message("/release", task)
     assert built is not None
     return built[0]
@@ -3952,8 +3958,12 @@ def test_a_message_that_carries_skills_is_ranked_on_its_task(
     assert _recommended(_turn("now build it again", history=history)) == others
 
 
-def test_a_scheduled_job_is_ranked_without_the_skills_attached_to_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The scheduler writes one invocation per attached skill, then its own notes and the job."""
+@pytest.mark.parametrize("attached", [["alpha", "bravo"], ["release"], ["alpha", "missing-skill", "bravo"]])
+def test_a_scheduled_job_is_ranked_without_the_skills_attached_to_it(
+    attached: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scheduler writes a notice about skills it could not find, one block per attached skill or
+    saved bundle, then its own notes and the job."""
     from cron.scheduler_prompt import _build_job_prompt
     from hermes_constants import get_hermes_home
 
@@ -3961,13 +3971,16 @@ def test_a_scheduled_job_is_ranked_without_the_skills_attached_to_it(monkeypatch
     embeddings, _query = _jev_library(home, monkeypatch)
     embeddings.nouls.update(alpha=0.99, bravo=0.98)
     _set_jev(home, enabled=True)
-    message = _build_job_prompt({"id": "job", "prompt": _BUILD_MESSAGE, "skills": ["alpha", "bravo"]})
+    _save_bundle(home)
+    message = _build_job_prompt({"id": "job", "prompt": _BUILD_MESSAGE, "skills": attached})
     assert message is not None and message.count("BUILD steps.") == 2
 
     assert _recommended(_turn(message)) == ["foxtrot", "charlie", "delta", "echo"]
     state = embeddings.jevs[-1]["state"]
     assert state["already_loaded"] == ["alpha", "bravo"]
     assert state["message"].endswith(_BUILD_MESSAGE) and "BUILD steps." not in state["message"]
+    history = ({"role": "user", "content": message}, {"role": "assistant", "content": "Done."})
+    assert _recommended(_turn("now build it again", history=history)) == ["foxtrot", "charlie", "delta", "echo"]
 
 
 @pytest.mark.parametrize("kind", ["auto_loaded", "invoked", "stacked", "bundle"])

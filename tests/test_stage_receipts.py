@@ -474,6 +474,28 @@ class LibraryCredentialTests(unittest.TestCase):
             with self.subTest(keys=keys), tempfile.TemporaryDirectory() as directory:
                 self.check(Path(directory), skills, keys)
 
+    def test_a_credential_across_a_cut_of_a_long_document_is_not_indexed(self) -> None:
+        # The index sends a document in inputs of at most 32,000 bytes. Cut there, the header and
+        # its credential land in different inputs, and neither looks like a secret alone.
+        for size in (32_000, 31_900):
+            head = ("word " * (size // 5))[:-8] + " Bearer "
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
+                wire = Wire()
+                with provider_boundary(wire):
+                    profile = Profile(Path(directory), "long", (Skill("alpha", "Alpha handles email.", "Email notes."),), settings())
+                    references = profile.home / "skills" / "alpha" / "references"
+                    references.mkdir()
+                    (references / "notes.md").write_text(f"{head}{OPAQUE} email notes.")
+                    try:
+                        profile.start()
+                    finally:
+                        stop_plugins()
+
+                sent = [text for batch in wire.embeddings for text in batch]
+                self.assertTrue(all(len(text) <= 32_000 for text in sent))
+                self.assertTrue(any(text.endswith(" email notes.") for text in sent))
+                self.assertNotIn(OPAQUE, wire.bodies())
+
     def check(self, root: Path, skills: tuple[Skill, ...], keys: str) -> None:
         wire = Wire()
         with provider_boundary(wire):

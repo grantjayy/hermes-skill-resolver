@@ -797,59 +797,62 @@ def _approves(message: str) -> bool:
 _SENDER_TAG_RE = re.compile(r"^\[[^\n]*?\] ")
 
 
-# Hermes puts a skill's whole text in front of the task when a session or a card preloads it, a
-# channel auto-loads it or someone invokes it. The gateway then wraps the message like any other:
-# the sender's ``[name] `` in a shared session, and channel backfill before ``[New message]``.
-_CARRIED_PREFIX = "[IMPORTANT: The "
-_CARRIED_START_RE = re.compile(r"(?:\A|\[New message\]\n)(?:\[[^\n]*?\] )??(?=\[IMPORTANT: The )")
-# One header per skill, where Hermes' own reader names only the first (a scheduled job with several
-# skills) or none (a preloaded one).
-_CARRIED_RE = re.compile(
-    r'^\[IMPORTANT: The user (?:launched this CLI session with|has invoked) the "([^"\n]+)" skill'
-    r"(?: preloaded\.|, [^\n]*The full skill content is loaded below\.\])",
+# Hermes puts a skill's whole text in the message when a session or a card preloads it, a channel
+# auto-loads it, a scheduled job names it or someone invokes it, and one of these can hold another.
+# So each skill's block is cut out where it stands, whatever surrounds it. A block opens with a note
+# on its own line, which may follow the sender's tag; the first note of a bundle lists its skills.
+_SKILL_NOTE_RE = re.compile(
+    r"^(?:\[[^\n]*?\] )??(?:"
+    r"\[IMPORTANT: The user has invoked the [^\n]* skill bundle, loading [^\n]*\]\n\n"
+    r"(?:Bundle: [^\n]*\n)?Skills loaded: (?P<bundle>[^\n]+)"
+    r'|\[IMPORTANT: The user has invoked the "(?P<invoked>[^"\n]+)" skill, [^\n]*The full skill content is loaded below\.\]'
+    r'|\[IMPORTANT: The user launched this CLI session with the "(?P<preloaded>[^"\n]+)" skill preloaded\.[^\n]*\]'
+    r'|\[IMPORTANT: The "(?P<auto>[^"\n]+)" skill is auto-loaded\.[^\n]*\]'
+    r'|\[Loaded as part of the (?:"[^"\n]*" skill bundle|stacked skill invocation "[^"\n]*")\.\]'
+    r")$",
     re.MULTILINE,
 )
+# What closes a block: the directory footer with up to three optional parts after it.
+_SKILL_FOOTER_RE = re.compile(
+    r"^\[Skill directory: [^\n]*\]\n[^\n]*then run them with the terminal tool using the absolute path\."
+    r"(?:\s*\[Skill config \(.*?\n\])?(?:\s*\[Skill setup note: .*?\](?=\n\n|\Z))?"
+    r"(?:\s*\[This skill has supporting files.*?/scripts/foo\.js`\)\.)?",
+    re.MULTILINE | re.DOTALL,
+)
+_INVOCATION_LABEL = "The user has provided the following instruction alongside the skill invocation: "
+_BUNDLE_LABEL = "\nUser instruction: "
+_RUNTIME_NOTE_RE = re.compile(r"\n\n\[Runtime note: .*\Z", re.DOTALL)
 
 
 def _typed_text(user_message: str) -> tuple[str, list[str]]:
     """(the current message without the skill text Hermes put in it, the skills that text belongs
-    to). The text is "" when the message holds nothing but skills. One layer can hold another: a
-    channel auto-loads its skill in front of an invoked one."""
-    text = user_message
+    to). The text is "" when the message holds nothing but skills."""
+    kept: list[str] = []
     carried: list[str] = []
-    while _CARRIED_PREFIX in text and (start := _CARRIED_START_RE.search(text)) is not None:
-        from agent.skill_commands import extract_user_instruction_from_skill_message, skills_loaded_by_scaffold
-
-        text = text[start.end():]
-        names = [*skills_loaded_by_scaffold(text), *_CARRIED_RE.findall(text)]
-        if not names:
-            break  # another kind of note
-        carried += names
-        rest = extract_user_instruction_from_skill_message(text)
-        if rest == text:
-            rest = _after_skill_text(text)
-        if rest == text:
-            break
-        text = rest or ""
-    return _current_message(text), list(dict.fromkeys(carried))
-
-
-def _after_skill_text(text: str) -> str:
-    """What follows the last skill in *text*. Every skill ends in the same footer sentence and up to
-    three optional blocks. A skill without a directory has no footer, so its end cannot be found
-    and *text* comes back whole."""
-    try:  # Hermes after upstream db4d50b9e7 keeps the shared message rules in session_rules.turns
-        from session_rules import turns as rules
-    except ImportError:  # older Hermes cores
-        from agent import skill_commands as rules
-
-    _skills, footer, tail = text.rpartition(rules._SKILL_DIR_NOTE_END)
-    if not footer:
-        return text
-    tail = tail.lstrip()
-    while (end := next((end for start, end in rules._TRAILING_BLOCK_ENDS if tail.startswith(start)), None)) is not None:
-        tail = tail.partition(end)[2].lstrip()
-    return tail
+    at, label = 0, user_message.rfind(_INVOCATION_LABEL)
+    note = _SKILL_NOTE_RE.search(user_message)
+    while note is not None:
+        following = _SKILL_NOTE_RE.search(user_message, note.end())
+        kept.append(user_message[at:note.start()])
+        if note["bundle"]:
+            # The names, the author's instruction and the person's, then the first skill.
+            at = following.start() if following else len(user_message)
+            kept.append(user_message[note.end():at].partition(_BUNDLE_LABEL)[2])
+        else:
+            # A scheduled job's skills have no footer: there the next note or the label ends them.
+            footer = _SKILL_FOOTER_RE.search(user_message, note.end())
+            ends = [(footer.start(), footer.end())] if footer else []
+            ends += [(start, start) for start in (following.start() if following else -1, label) if start >= note.end()]
+            if not ends:
+                at = note.start()
+                break  # nothing marks where this skill stops
+            at = min(ends)[1]
+        carried += (note["bundle"] or note["invoked"] or note["preloaded"] or note["auto"] or "").split(", ")
+        note = _SKILL_NOTE_RE.search(user_message, at)
+    text = "".join([*kept, user_message[at:]])
+    if carried:
+        text = _RUNTIME_NOTE_RE.sub("", text.replace(_INVOCATION_LABEL, ""))
+    return _current_message(text), [name for name in dict.fromkeys(carried) if name]
 
 
 def _previous_assistant_message(history: object, session_id: str) -> str:
@@ -1618,12 +1621,14 @@ def register(ctx: PluginContext) -> None:
 
         previous = _previous_assistant_message(conversation_history, session_id)
         typed, carried = _typed_text(user_message)
-        # A bracketed start can be the sender's name or a label the person typed. Only an approval,
-        # which is nothing but its phrase, is read without it.
+        # A bracketed start can be the sender's name or a label the person typed. An approval or an
+        # acknowledgement is nothing but its phrase, so only those are read without it.
         human = _SENDER_TAG_RE.sub("", typed, count=1)
         approval = bool(previous) and _approves(human)
-        if is_trivial_prompt(typed) and not approval:
-            return None  # a bare acknowledgement, with no proposal before it or declining one, asks for nothing
+        # A bare acknowledgement, with no proposal before it or declining one, asks for nothing.
+        idle = is_trivial_prompt(human) and not approval
+        if idle and human == typed:
+            return None
         # Turns never discover the library or refresh the index: after a skill write either can
         # take seconds, and background review writes nearly every turn. They serve the worker's
         # last published snapshot, even if the library has changed since.
@@ -1650,6 +1655,9 @@ def register(ctx: PluginContext) -> None:
             logger.info("skill_recommendation session=%s turn=%s skipped reason=%s waited_ms=%.1f",
                         session_id, turn_id, reason, waited_ms)
             return None
+        hits = _exact_hits(snapshot.triggers, typed)
+        if idle and not hits:
+            return None  # the bracketed start was a name, not a label that asks for a skill
         # What the human typed is redacted like the previous answer before any provider sees it.
         message = redact(human if approval else typed)
         min_score, top_k = _scoring(ctx)
@@ -1703,7 +1711,6 @@ def register(ctx: PluginContext) -> None:
             anti = _anti_triggered(snapshot.anti_triggers, typed)
             loaded = (_loaded_skills(conversation_history) | set(carried)) & snapshot.descriptions.keys()
             excluded: dict[str, _Stage] = {**dict.fromkeys(loaded, "loaded"), **dict.fromkeys(anti, "anti")}
-            hits = _exact_hits(snapshot.triggers, typed)
             choice = _choose(
                 snapshot, retrieve, key, message, excluded, hits, min_score, top_k, rerank, jev,
                 previous=previous, carried=carried,

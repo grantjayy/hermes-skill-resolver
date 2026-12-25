@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from array import array
 from functools import lru_cache
 import hashlib
@@ -261,9 +261,8 @@ def embed(
     texts: Sequence[str], config: SemanticConfig, *, query: bool,
     on_request: Callable[[], None] | None = None, client: httpx.Client | None = None,
 ) -> list[list[float]]:
-    """Vectors for *texts* in order. *client* is a lookup's shared connection pool; without one the
-    request opens its own. A query arrives redacted; library text is redacted here, so its stored
-    identity stays that of the text on disk."""
+    """Vectors for *texts*, already redacted, in order. *client* is a lookup's shared connection
+    pool; without one the request opens its own."""
     if not config.api_key:
         raise SemanticUnavailable(
             "Configure VOYAGE_AI_API_KEY before semantic queries"
@@ -276,8 +275,6 @@ def embed(
         if limits is None:
             raise SemanticUnavailable(f"Embedding model {config.model!r} is not supported")
         texts = [_chunks(text, limits.input_tokens)[0] for text in texts]
-    else:
-        texts = [redact(text) for text in texts]
     timeout = config.query_timeout if query else config.timeout
     try:
         with httpx.Client(timeout=timeout) if client is None else nullcontext(client) as connection:
@@ -1027,6 +1024,26 @@ def _current_rows(connection: sqlite3.Connection) -> dict[tuple, tuple]:
         raise
 
 
+def _redacted_units(
+    wanted: Sequence[_IndexUnit], units: Sequence[_IndexUnit], limits: ModelLimits,
+) -> list[_IndexUnit]:
+    """*wanted* as the provider may see them. A document is redacted whole and then cut, so that a
+    credential across a cut is gone from both sides. Its cuts can move by the length of a mask;
+    the stored identity stays that of the text on disk."""
+    chunks: dict[tuple[str, str], list[str]] = {}
+    for unit in units:
+        chunks.setdefault((unit.name, unit.document.path), []).append(unit.text)
+    outgoing: dict[tuple[str, str], list[str]] = {}
+    for unit in wanted:
+        key = (unit.name, unit.document.path)
+        if key not in outgoing:
+            outgoing[key] = _chunks(redact("".join(chunks[key])), limits.input_tokens)
+    return [
+        replace(unit, text=pieces[min(unit.chunk, len(pieces) - 1)])
+        for unit in wanted for pieces in (outgoing[(unit.name, unit.document.path)],)
+    ]
+
+
 def _sync_index(
     connection: sqlite3.Connection, units: Sequence[_IndexUnit], limits: ModelLimits,
     config: SemanticConfig, on_embedding_request: Callable[[], None] | None,
@@ -1060,7 +1077,9 @@ def _sync_index(
         with _shared_embedding_lock(shared):
             have.update(_shared_get(shared, [keys[id(unit)] for unit in missing]))
             missing = [unit for unit in missing if keys[id(unit)] not in have]
-            for batch in _batches(missing, limits):
+            outgoing = _redacted_units(missing, units, limits)
+            keys = {id(sent): keys[id(unit)] for unit, sent in zip(missing, outgoing, strict=True)}
+            for batch in _batches(outgoing, limits):
                 vectors = embed(
                     [unit.text for unit in batch], config, query=False,
                     on_request=on_embedding_request,

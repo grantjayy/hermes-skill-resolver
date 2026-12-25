@@ -137,7 +137,7 @@ A skill counts as loaded when the history holds a `skill_view` result with `succ
 
 Turns send the latest visible assistant response before the current human message. The selector skips tool-call messages, reasoning, internal notices and messages from another session. An approval inherits the proposed action. A rejection or a change of topic does not. `skill_query` never reads conversation history. The plugin does not use the host's rewritten `retrieval_query`: the previous answer and the message found more of the right skills, so a lookup does not have to wait for the rewrite.
 
-Credentials are redacted before any text leaves the process: the message, the previous answer, and the names, descriptions, triggers, paths and text of skills. Matching and the index identities use the original text.
+Credentials are redacted before any text leaves the process: the message, the previous answer, and the names, descriptions, triggers, paths and text of skills. A document is redacted whole before the index cuts it into inputs. Matching and the index identities use the original text.
 
 Each turn writes a receipt to a private directory under `cache/scratch/skill-recommendation-*`, on a thread beside the turn. It is redacted as a whole. It records each skill's scores and final stage, the check and rerank requests and responses, the status, timing and usage of each sweep request, model names and floors. The writer refuses unsafe symlink paths. Routine logs carry no message bodies or credentials.
 
