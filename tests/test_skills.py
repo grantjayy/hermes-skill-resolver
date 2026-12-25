@@ -1815,7 +1815,7 @@ def test_a_library_that_keeps_changing_fails_closed(
         return result
 
     monkeypatch.setattr(st, "_fresh_skill_metadata", churning)
-    skill_md.write_text("---\nname: steady\ndescription: Steady notes\n---\nTELEMETRY steps.\n")
+    skill_md.write_text("---\nname: steady\ndescription: Revised notes\n---\nTELEMETRY steps.\n")
     result = query("telemetry")
     assert result["success"] is False and result["semantic_status"] == "discovery_failed"
     assert _identities(home) == before
@@ -1946,7 +1946,7 @@ def test_a_turn_after_a_skill_write_serves_the_published_snapshot(
         return result
 
     monkeypatch.setattr(st, "_fresh_skill_metadata", churning)
-    skill_md.write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
+    skill_md.write_text("---\nname: steady\ndescription: Revised notes\n---\nBUILD steps.\n")
     assert worker.tick() == "changing"
     assert "- steady (score 1.00, semantic): Steady notes" in _turn("walk me through the telemetry steps").splitlines()
 
@@ -2066,8 +2066,9 @@ def test_restart_rejects_stale_or_malformed_discovery(
     plugin._CANDIDATE_CACHE = None
     with caplog.at_level("INFO"):
         restored = plugin._candidates()
-    assert walks
-    assert any("cache_rejected" in record.message for record in caplog.records)
+    # Only text went with the removed reference, so the saved discovery is brought up to date.
+    assert bool(walks) == (damage != "remove")
+    assert any("cache_rejected" in record.message for record in caplog.records) == (damage != "remove")
     assert restored == plugin._discover_candidates()
     if damage == "root":
         assert "added" in {item.name for item in restored}
@@ -2106,6 +2107,7 @@ def test_discovery_write_failure_keeps_valid_in_memory_candidates(
     directory, _query, _embeddings = _library_with_reference(home, monkeypatch)
     plugin = _plugin(home)
     (directory / "references/deep/notes.md").write_text("Changed CARTOGRAPHY notes.")
+    (directory / "SKILL.md").write_text("---\nname: library\ndescription: Changed notes\n---\nTELEMETRY.\n")  # needs a scan
     def denied(*args, **kwargs):
         raise PermissionError("fixture")
     monkeypatch.setattr(utils, "atomic_json_write", denied)
