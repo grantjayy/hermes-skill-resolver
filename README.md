@@ -79,7 +79,7 @@ plugins:
 - `jev.timeout`: the seconds the Jev call may take.
 - `refresh.enabled`: keep the index current in the background. When it is false, the plugin prepares the index once at startup.
 - `refresh.interval_seconds`: how often the background worker checks the library for changes.
-- `stable_skills`: skill names that the background review may not edit. A person can still edit them in a chat.
+- `stable_skills`: skill names that agents may not edit with `skill_manage`, `write_file` or `patch`, in any session. Name the way to change such a skill in its frontmatter, under `edit_policy`.
 
 An invalid `semantic.min_score`, `semantic.top_k`, `rerank.*`, `jev.*` or `stable_skills` value keeps its default and logs a warning. It never fails a turn. The plugin does not check `semantic.model` or the `refresh` settings this way.
 

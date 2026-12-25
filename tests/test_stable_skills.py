@@ -1,4 +1,4 @@
-"""Background review never writes a stable skill; foreground sessions still can."""
+"""No session writes a stable skill with its own tools; other skills and files stay writable."""
 
 from __future__ import annotations
 
@@ -121,10 +121,72 @@ class StableSkillGuardTests(unittest.TestCase):
         self.assertNotIn("stable skill", json.dumps(result))
         self.assertIn("Changed deploy body.", self.body("deploy-notes"))
 
-    def test_foreground_session_may_write_a_stable_skill(self) -> None:
-        result = self.call([self.edit("coding-loop")], review=False)
-        self.assertNotIn("stable skill", json.dumps(result))
-        self.assertIn("Changed coding loop body.", self.body("coding-loop"))
+    def call_from(self, source: str, tool: str, args: dict[str, object]) -> str:
+        """One foreground tool call from a session whose stored row has *source*."""
+        from model_tools import handle_function_call
+        from persistence.core.context import ProfileScope
+        from persistence_assembly import open_persistence
+
+        with self.profile.active():
+            with open_persistence(ProfileScope(profile_dir=self.profile.home, name="stable")) as store:
+                if store.sessions.get(f"s-{source}") is None:
+                    store.sessions.create_exclusive(f"s-{source}", source=source)
+            return handle_function_call(tool, args, task_id="t", session_id=f"s-{source}")
+
+    def test_no_session_writes_a_stable_skill(self) -> None:
+        for source in ("discord", "local", "cli", "kanban", "oneshot", "subagent", "tool", "cron"):
+            with self.subTest(source):
+                result = self.call_from(source, "skill_manage", {"operations": [self.edit("coding-loop")]})
+                self.assertIn("stable skill(s) coding-loop", result)
+                self.assertIn("edit_policy", result)
+                self.assertIn("Original coding loop body.", self.body("coding-loop"))
+
+    def test_a_session_writes_other_skills_and_files(self) -> None:
+        self.call_from("local", "skill_manage", {"operations": [self.edit("deploy-notes")]})
+        self.assertIn("Changed deploy body.", self.body("deploy-notes"))
+        notes = Path(self.directory.name) / "run" / "coding-loop" / "notes.md"
+        support = self.profile.home / "skills" / "deploy-notes" / "references" / "coding-loop" / "example.md"
+        for path in (notes, support):
+            with self.subTest(path.parent.parent.name):
+                self.assertNotIn("stable skill", self.call_from("local", "write_file", {"path": str(path), "content": "x"}))
+                self.assertEqual(path.read_text().strip(), "x")
+
+    def test_every_copy_of_a_stable_skill_is_protected(self) -> None:
+        for folder in ("a", "z"):
+            copy = self.profile.home / "skills" / folder / "coding-loop"
+            copy.mkdir(parents=True)
+            (copy / "SKILL.md").write_text(self.body("coding-loop"))
+        for path in sorted((self.profile.home / "skills").rglob("coding-loop/SKILL.md")):
+            with self.subTest(path.parent.parent.name):
+                args = {"path": str(path), "old_string": "Original", "new_string": "Changed"}
+                self.assertIn("stable skill(s) coding-loop", self.call_from("local", "patch", args))
+                self.assertIn("Original coding loop body.", path.read_text())
+
+    def test_the_displayed_name_reaches_no_stable_skill(self) -> None:
+        path = self.profile.home / "skills" / "coding-loop" / "SKILL.md"
+        path.write_text(path.read_text().replace("name: coding-loop", "name: coding-loop-guide"))
+        result = self.call_from("local", "skill_manage", {"operations": [self.edit("coding-loop-guide")]})
+        self.assertIn("stable skill(s) coding-loop-guide", result)
+        self.assertIn("Original coding loop body.", self.body("coding-loop"))
+
+    def test_file_tools_reach_no_stable_skill(self) -> None:
+        path = self.profile.home / "skills" / "coding-loop" / "SKILL.md"
+        link = Path(self.directory.name) / "link"
+        link.symlink_to(path.parent)
+        patch = f"*** Begin Patch\n*** Update File: {path}\n@@\n-Original coding loop body.\n+Changed.\n*** End Patch"
+        for label, tool, args in (
+            ("write", "write_file", {"path": str(path), "content": "x"}),
+            ("new reference", "write_file", {"path": str(path.parent / "references" / "n.md"), "content": "x"}),
+            ("through a link", "write_file", {"path": str(link / "SKILL.md"), "content": "x"}),
+            ("replace", "patch", {"path": str(path), "old_string": "Original", "new_string": "Changed"}),
+            ("patch body", "patch", {"mode": "patch", "patch": patch}),
+            ("patch header with two spaces", "patch", {"patch": patch.replace("*** Update", "***  Update")}),
+            ("patch header without a space", "patch", {"patch": patch.replace("*** Update", "***Update")}),
+            ("move out", "patch", {"patch": f"*** Begin Patch\n*** Move File: {path} -> {path.parent.parent}/x.md\n*** End Patch"}),
+        ):
+            with self.subTest(label):
+                self.assertIn("stable skill(s) coding-loop", self.call_from("local", tool, args))
+        self.assertIn("Original coding loop body.", self.body("coding-loop"))
 
     def test_invalid_list_protects_nothing_and_never_raises(self) -> None:
         self.profile.configure({**self.settings, "stable_skills": "coding-loop"})

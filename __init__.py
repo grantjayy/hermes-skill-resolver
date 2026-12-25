@@ -1338,7 +1338,7 @@ def _scoring(ctx: PluginContext) -> tuple[float, int]:
 
 
 def _stable_skill_names(ctx: PluginContext) -> frozenset[str]:
-    """``stable_skills``: skill names the background review may not write. Reread on every call."""
+    """``stable_skills``: skill names that no session may write. Reread on every call."""
     value = _setting(ctx, "stable_skills", [])
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         logger.warning("hermes-skill-resolver stable_skills=%r is not a list of names; protecting none", value)
@@ -1363,35 +1363,79 @@ def _skill_manage_targets(args: object) -> set[str]:
     return {name.strip().rstrip("/").rsplit("/", 1)[-1] for name in names if isinstance(name, str) and name.strip()}
 
 
-def _register_stable_guard(ctx: PluginContext) -> None:
-    """Stable skills change only when a person asks. Upstream lets the background review write any
-    skill (pins block only deletion), so this ``pre_tool_call`` veto refuses review writes to the
-    names in ``stable_skills``. Foreground sessions are never blocked."""
-    def protect_stable_skills(*, tool_name: str = "", args: object = None, **kwargs: object) -> dict[str, str] | None:
-        if tool_name != "skill_manage":
-            return None
-        from tools.skill_provenance import is_background_review
+def _written_stable_skills(tool_name: str, args: object, task_id: str, stable: frozenset[str]) -> set[str]:
+    """The stable skills whose folders one ``write_file`` or ``patch`` call writes into.
 
-        if not is_background_review():
+    Read with the core's own patch parser and skill walk, so the guard and the tool agree on the target.
+    A trusted project's skill of the same name belongs to that repository and is not a stable skill."""
+    args = coerce_tool_args(tool_name, copy.deepcopy(args)) if isinstance(args, dict) else {}
+    paths = [args.get("path")]
+    if tool_name == "patch" and isinstance(args.get("patch"), str):
+        from tools.builtin.files.v4a import parse_v4a_patch
+
+        for operation in parse_v4a_patch(args["patch"])[0]:
+            paths += [operation.file_path, operation.new_path]
+    from tools.builtin.files.guards import _resolved_or_raw
+
+    targets = [Path(os.path.realpath(os.path.expanduser(_resolved_or_raw(path.strip(), task_id or "default"))))
+               for path in paths if isinstance(path, str) and path.strip()]
+    # The walk over the library runs only when a path names a stable skill at all.
+    named = stable.intersection(part for target in targets for part in target.parts)
+    if not named:
+        return set()
+    from agent.skill_utils import get_all_skills_dirs
+    from tools.skill_manager_tool import _iter_skill_dirs
+
+    # Every copy counts: a profile's own copy must not leave the shared one open.
+    folders = [folder for root in get_all_skills_dirs() if root.is_dir()
+               for folder in _iter_skill_dirs(root) if folder.name in named]
+    return {folder.name for folder in folders if any(target.is_relative_to(os.path.realpath(folder)) for target in targets)}
+
+
+def _register_stable_guard(ctx: PluginContext) -> None:
+    """Stable skills change only on the user's order. Upstream lets every session and the background
+    review write any skill (pins block only deletion), so this ``pre_tool_call`` veto refuses the
+    agent's own write tools on the names in ``stable_skills``, whatever session calls them."""
+    def protect_stable_skills(
+        *, tool_name: str = "", args: object = None, task_id: str = "", **kwargs: object,
+    ) -> dict[str, str] | None:
+        if tool_name not in {"skill_manage", "write_file", "patch"}:
             return None
         stable = _stable_skill_names(ctx)
         if not stable:
             return None
-        targets = _skill_manage_targets(args)
-        if not targets:
-            # Fail closed: a write whose target this guard cannot read could be a stable skill.
-            logger.warning("hermes-skill-resolver refused a background review skill_manage call "
-                           "with no readable skill name")
-            return {"action": "block", "message": (
-                "Refusing background review skill write: no skill name could be read from the "
-                "arguments. Send operations as an array of objects, each with its own name.")}
-        protected = sorted(targets & stable)
+        from tools.skill_provenance import is_background_review
+
+        review = is_background_review()
+        if tool_name == "skill_manage":
+            targets = _skill_manage_targets(args)
+            if not targets and review:
+                # Fail closed: a write whose target this guard cannot read could be a stable skill.
+                logger.warning("hermes-skill-resolver refused a background review skill_manage call "
+                               "with no readable skill name")
+                return {"action": "block", "message": (
+                    "Refusing background review skill write: no skill name could be read from the "
+                    "arguments. Send operations as an array of objects, each with its own name.")}
+            from tools.skill_lock import is_locked_skill
+
+            # Also a skill whose folder is listed and whose displayed name differs.
+            protected = sorted(name for name in targets if is_locked_skill(name, stable))
+        else:
+            protected = sorted(_written_stable_skills(tool_name, args, task_id, stable))
         if not protected:
             return None
+        names = ", ".join(protected)
+        if review:
+            return {"action": "block", "message": (
+                f"Refusing background review write to stable skill(s) {names}: these skills "
+                "change only when the user asks. Do not save the lesson in another skill instead. If "
+                "nothing else qualifies, say 'Nothing to save.'")}
+        logger.info("hermes-skill-resolver refused %s on stable skill(s) %s", tool_name, names)
         return {"action": "block", "message": (
-            f"Refusing background review write to stable skill(s) {', '.join(protected)}: these skills "
-            "change only when the user asks. Do not save the lesson in another skill instead. If "
-            "nothing else qualifies, say 'Nothing to save.'")}
+            f"Refusing write to stable skill(s) {names}: they change only when the user orders that "
+            "change. If the user did, follow `edit_policy` in the skill's frontmatter. Otherwise leave "
+            "the skill alone, tell whoever gave you this work what you would change, and go on. Do not "
+            "write it another way or into another skill.")}
 
     ctx.register_hook("pre_tool_call", protect_stable_skills)
 
