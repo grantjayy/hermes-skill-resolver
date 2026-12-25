@@ -1383,9 +1383,13 @@ def _written_stable_skills(tool_name: str, args: object, task_id: str, stable: f
     named = stable.intersection(part for target in targets for part in target.parts)
     if not named:
         return set()
-    from tools.skill_lock import _skill_dirs
+    from agent.skill_utils import get_all_skills_dirs
+    from tools.skill_manager_tool import _iter_skill_dirs
 
-    return {name for name, folder in _skill_dirs(set(named)) if any(target.is_relative_to(folder) for target in targets)}
+    # Every copy counts: a profile's own copy must not leave the shared one open.
+    folders = [folder for root in get_all_skills_dirs() if root.is_dir()
+               for folder in _iter_skill_dirs(root) if folder.name in named]
+    return {folder.name for folder in folders if any(target.is_relative_to(os.path.realpath(folder)) for target in targets)}
 
 
 def _register_stable_guard(ctx: PluginContext) -> None:

@@ -151,6 +151,17 @@ class StableSkillGuardTests(unittest.TestCase):
                 self.assertNotIn("stable skill", self.call_from("local", "write_file", {"path": str(path), "content": "x"}))
                 self.assertEqual(path.read_text().strip(), "x")
 
+    def test_every_copy_of_a_stable_skill_is_protected(self) -> None:
+        for folder in ("a", "z"):
+            copy = self.profile.home / "skills" / folder / "coding-loop"
+            copy.mkdir(parents=True)
+            (copy / "SKILL.md").write_text(self.body("coding-loop"))
+        for path in sorted((self.profile.home / "skills").rglob("coding-loop/SKILL.md")):
+            with self.subTest(path.parent.parent.name):
+                args = {"path": str(path), "old_string": "Original", "new_string": "Changed"}
+                self.assertIn("stable skill(s) coding-loop", self.call_from("local", "patch", args))
+                self.assertIn("Original coding loop body.", path.read_text())
+
     def test_the_displayed_name_reaches_no_stable_skill(self) -> None:
         path = self.profile.home / "skills" / "coding-loop" / "SKILL.md"
         path.write_text(path.read_text().replace("name: coding-loop", "name: coding-loop-guide"))
