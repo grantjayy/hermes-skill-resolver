@@ -1338,7 +1338,7 @@ def _scoring(ctx: PluginContext) -> tuple[float, int]:
 
 
 def _stable_skill_names(ctx: PluginContext) -> frozenset[str]:
-    """``stable_skills``: skill names the background review may not write. Reread on every call."""
+    """``stable_skills``: skill names that no session may write. Reread on every call."""
     value = _setting(ctx, "stable_skills", [])
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         logger.warning("hermes-skill-resolver stable_skills=%r is not a list of names; protecting none", value)
@@ -1363,35 +1363,73 @@ def _skill_manage_targets(args: object) -> set[str]:
     return {name.strip().rstrip("/").rsplit("/", 1)[-1] for name in names if isinstance(name, str) and name.strip()}
 
 
-def _register_stable_guard(ctx: PluginContext) -> None:
-    """Stable skills change only when a person asks. Upstream lets the background review write any
-    skill (pins block only deletion), so this ``pre_tool_call`` veto refuses review writes to the
-    names in ``stable_skills``. Foreground sessions are never blocked."""
-    def protect_stable_skills(*, tool_name: str = "", args: object = None, **kwargs: object) -> dict[str, str] | None:
-        if tool_name != "skill_manage":
-            return None
-        from tools.skill_provenance import is_background_review
+_PATCHED_FILE = re.compile(r"^\*\*\* (?:(?:Update|Add|Delete|Move) File|Move to):\s*(.+?)\s*$", re.MULTILINE)
 
-        if not is_background_review():
+
+def _written_stable_skills(tool_name: str, args: object, task_id: str, stable: frozenset[str]) -> set[str]:
+    """The stable skills whose files one ``write_file`` or ``patch`` call writes."""
+    args = coerce_tool_args(tool_name, copy.deepcopy(args)) if isinstance(args, dict) else {}
+    paths = [args.get("path")]
+    if tool_name == "patch" and isinstance(args.get("patch"), str):
+        for target in _PATCHED_FILE.findall(args["patch"]):
+            paths += target.split(" -> ")
+    paths = [path for path in paths if isinstance(path, str) and path.strip()]
+    if not paths:
+        return set()
+    from agent.skill_utils import get_all_skills_dirs
+    from tools.builtin.files.guards import _resolved_or_raw
+
+    roots = [os.path.realpath(root) for root in get_all_skills_dirs()]
+    found: set[str] = set()
+    for path in paths:
+        real = Path(os.path.realpath(os.path.expanduser(_resolved_or_raw(path.strip(), task_id or "default"))))
+        for root in roots:
+            if real.is_relative_to(root):
+                found.update(stable.intersection(real.relative_to(root).parts[:-1]))
+    return found
+
+
+def _register_stable_guard(ctx: PluginContext) -> None:
+    """Stable skills change only on the user's order. Upstream lets every session and the background
+    review write any skill (pins block only deletion), so this ``pre_tool_call`` veto refuses the
+    agent's own write tools on the names in ``stable_skills``, whatever session calls them."""
+    def protect_stable_skills(
+        *, tool_name: str = "", args: object = None, task_id: str = "", **kwargs: object,
+    ) -> dict[str, str] | None:
+        if tool_name not in {"skill_manage", "write_file", "patch"}:
             return None
         stable = _stable_skill_names(ctx)
         if not stable:
             return None
-        targets = _skill_manage_targets(args)
-        if not targets:
-            # Fail closed: a write whose target this guard cannot read could be a stable skill.
-            logger.warning("hermes-skill-resolver refused a background review skill_manage call "
-                           "with no readable skill name")
-            return {"action": "block", "message": (
-                "Refusing background review skill write: no skill name could be read from the "
-                "arguments. Send operations as an array of objects, each with its own name.")}
-        protected = sorted(targets & stable)
+        from tools.skill_provenance import is_background_review
+
+        review = is_background_review()
+        if tool_name == "skill_manage":
+            targets = _skill_manage_targets(args)
+            if not targets and review:
+                # Fail closed: a write whose target this guard cannot read could be a stable skill.
+                logger.warning("hermes-skill-resolver refused a background review skill_manage call "
+                               "with no readable skill name")
+                return {"action": "block", "message": (
+                    "Refusing background review skill write: no skill name could be read from the "
+                    "arguments. Send operations as an array of objects, each with its own name.")}
+            protected = sorted(targets & stable)
+        else:
+            protected = sorted(_written_stable_skills(tool_name, args, task_id, stable))
         if not protected:
             return None
+        names = ", ".join(protected)
+        if review:
+            return {"action": "block", "message": (
+                f"Refusing background review write to stable skill(s) {names}: these skills "
+                "change only when the user asks. Do not save the lesson in another skill instead. If "
+                "nothing else qualifies, say 'Nothing to save.'")}
+        logger.info("hermes-skill-resolver refused %s on stable skill(s) %s", tool_name, names)
         return {"action": "block", "message": (
-            f"Refusing background review write to stable skill(s) {', '.join(protected)}: these skills "
-            "change only when the user asks. Do not save the lesson in another skill instead. If "
-            "nothing else qualifies, say 'Nothing to save.'")}
+            f"Refusing write to stable skill(s) {names}: they change only when the user orders that "
+            "change. If the user did, follow `edit_policy` in the skill's frontmatter. Otherwise leave "
+            "the skill alone, tell whoever gave you this work what you would change, and go on. Do not "
+            "write it another way or into another skill.")}
 
     ctx.register_hook("pre_tool_call", protect_stable_skills)
 
