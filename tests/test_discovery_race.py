@@ -384,7 +384,7 @@ class DiscoveryRaceTests(unittest.TestCase):
     def test_a_restart_catches_up_from_an_older_saved_discovery(self) -> None:
         # The saved file is large, so an update of a few texts does not rewrite it every time.
         self.rank_by_embedding()
-        saved = self.profile.home / "cache" / "skills" / "discovery.json"
+        saved = self.profile.home / "cache" / "skills" / "discovery-v2.json"
         before = saved.read_bytes()
         (self.references / "notes.md").write_text("Pooler notes.\n")
         self.assertEqual(self.tick(), "refreshed")

@@ -252,7 +252,7 @@ def _rerank_key(document: str) -> str | tuple[str, str]:
 
 
 def _index_tables(home: Path) -> set[str]:
-    connection = sqlite3.connect(home / "cache/skills/semantic_index.sqlite")
+    connection = sqlite3.connect(home / "cache/skills/semantic_index-v2.sqlite")
     try:
         return {
             row[0]
@@ -269,7 +269,7 @@ def _indexed_chunks(home: Path) -> list[tuple[str, str, int]]:
     """
     if "document_embeddings" not in _index_tables(home):
         return []
-    connection = sqlite3.connect(home / "cache/skills/semantic_index.sqlite")
+    connection = sqlite3.connect(home / "cache/skills/semantic_index-v2.sqlite")
     try:
         return sorted(
             connection.execute("SELECT name, document, chunk FROM document_embeddings")
@@ -281,15 +281,6 @@ def _indexed_chunks(home: Path) -> list[tuple[str, str, int]]:
 def _indexed_documents(home: Path) -> list[tuple[str, str]]:
     """(skill, document) rows actually persisted in the profile-local semantic index."""
     return [(name, document) for name, document, _ in _indexed_chunks(home)]
-
-
-def _legacy_rows(home: Path) -> list[tuple]:
-    """Every row of the superseded pre-repair table, which an upgrade must leave untouched."""
-    connection = sqlite3.connect(home / "cache/skills/semantic_index.sqlite")
-    try:
-        return sorted(connection.execute("SELECT * FROM embeddings"))
-    finally:
-        connection.close()
 
 
 def _ready(home: Path, monkeypatch: pytest.MonkeyPatch, refresh: dict | None = None):
@@ -421,7 +412,7 @@ def test_gateway_readiness_first_request_waits_for_publication(
     assert _refresher(home).startup_done.wait(30)
     if cache not in {"cold", "empty"}:
         assert query("build")["semantic"]
-    metadata = home / "cache/skills/discovery.json"
+    metadata = home / "cache/skills/discovery-v2.json"
     if cache == "missing":
         metadata.unlink()
     elif cache == "stale":
@@ -544,7 +535,7 @@ def test_gateway_readiness_controls_cancel_and_unload(monkeypatch, gateway_readi
     native = Path.read_text
 
     def held(path, *args, **kwargs):
-        if path == home / "cache/skills/discovery.json" and threading.current_thread().name == "hermes-skill-resolver-refresh":
+        if path == home / "cache/skills/discovery-v2.json" and threading.current_thread().name == "hermes-skill-resolver-refresh":
             entered.set()
             assert release.wait(30)
         return native(path, *args, **kwargs)
@@ -800,10 +791,10 @@ def test_query_recommendations_and_native_loader(
     try:
         discover_plugins(force=True)
         assert query("build fixture")["exact"] == []
-        assert (other / "cache/skills/semantic_index.sqlite").exists()
+        assert (other / "cache/skills/semantic_index-v2.sqlite").exists()
     finally:
         reset_hermes_home_override(token)
-    assert (home / "cache/skills/semantic_index.sqlite").exists()
+    assert (home / "cache/skills/semantic_index-v2.sqlite").exists()
 
 
 def test_body_and_reference_documents_are_indexed_and_stay_fresh(
@@ -1212,70 +1203,49 @@ def test_partial_batch_failure_rolls_back_and_retry_recovers(
     assert len(_indexed_chunks(home)) == 16
 
 
-@pytest.mark.parametrize(
-    "legacy_ddl, legacy_row",
-    [
-        (
-            "CREATE TABLE embeddings (name TEXT PRIMARY KEY, identity TEXT NOT NULL,"
-            " model TEXT NOT NULL, vector TEXT NOT NULL)",
-            ("library", "stale", "voyage-4-large", "[1.0, 0.0, 0.0, 0.0]"),
-        ),
-        (
-            "CREATE TABLE embeddings (name TEXT NOT NULL, document TEXT NOT NULL,"
-            " identity TEXT NOT NULL, model TEXT NOT NULL, vector TEXT NOT NULL,"
-            " PRIMARY KEY (name, document))",
-            ("library", "", "stale", "voyage-4-large", "[1.0, 0.0, 0.0, 0.0]"),
-        ),
-    ],
-    ids=["per-name", "per-document"],
-)
-def test_superseded_index_schemas_keep_working_and_are_left_intact(
-    legacy_ddl: str, legacy_row: tuple, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A profile holding a pre-repair index keeps working. The superseded table is preserved rather
-    than dropped, and its stale vectors never masquerade as body or reference embeddings."""
+def test_a_process_of_the_version_before_works_beside_this_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process keeps the version it started with, so after an update it works beside this one
+    until it ends. Neither may undo what the other stored, nor take the other's writes for a change
+    of its own. Here the older one commits while this one reads its index back: in one file that
+    failed the refresh, and at startup the gateway then refused the message."""
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
-    directory = home / "skills/library"
-    (directory / "references").mkdir(parents=True)
-    (directory / "SKILL.md").write_text(
-        "---\nname: library\ndescription: Plumbing notes\n---\nSignal covers TELEMETRY.\n"
-    )
-    (directory / "references/notes.md").write_text("CARTOGRAPHY of every consumer.\n")
-    index = home / "cache/skills/semantic_index.sqlite"
-    index.parent.mkdir(parents=True)
-    connection = sqlite3.connect(index)
+    caches = home / "cache/skills"
+    caches.mkdir(parents=True)
+    (caches / "discovery.json").write_text("theirs")
+    theirs = sqlite3.connect(caches / "semantic_index.sqlite", isolation_level=None)
     try:
-        connection.execute(legacy_ddl)
-        connection.execute(
-            "INSERT INTO embeddings VALUES (" + ", ".join("?" * len(legacy_row)) + ")", legacy_row
+        theirs.execute(
+            "CREATE TABLE document_embeddings (name TEXT NOT NULL, document TEXT NOT NULL,"
+            " chunk INTEGER NOT NULL, identity TEXT NOT NULL, model TEXT NOT NULL,"
+            " vector TEXT NOT NULL, PRIMARY KEY (name, document, chunk))"
         )
-        connection.commit()
+        theirs.execute(
+            "INSERT INTO document_embeddings VALUES ('library', '', 0, 'before', 'voyage-4-large', '[1.0, 0.0, 0.0, 0.0]')"
+        )
+        directory, query, _embeddings = _library_with_reference(home, monkeypatch)
+        worker, semantic = _refresher(home), _plugin(home).semantic
+        parse = semantic._parse_rows
+
+        def parse_while_the_older_one_commits(*args):
+            vectors = parse(*args)
+            theirs.execute("UPDATE document_embeddings SET identity = 'after'")
+            return vectors
+
+        monkeypatch.setattr(semantic, "_parse_rows", parse_while_the_older_one_commits)
+        (directory / "references/deep/notes.md").write_text("Nothing of note.\n")
+        assert worker.tick() == "refreshed"
+        assert query("cartography")["semantic"] == []
+        assert [row["name"] for row in query("telemetry")["semantic"]] == ["library"]
+        # The older one's row holds a "build" vector. Read by this version it would recommend the
+        # skill for a query that no current document matches.
+        assert query("build")["semantic"] == []
+        rows = theirs.execute("SELECT * FROM document_embeddings").fetchall()
     finally:
-        connection.close()
-
-    embeddings, query = _ready(home, monkeypatch)
-
-    # A rejected first upgrade publishes nothing and leaves the superseded cache exactly as it was.
-    embeddings.fail_request(1)
-    failed = query("telemetry")
-    assert failed["success"] is False and failed["semantic_status"] == "unavailable"
-    assert _index_tables(home) == {"embeddings"}
-    assert _legacy_rows(home) == [legacy_row]
-
-    body_hit = query("telemetry")
-    assert body_hit["success"] and [row["name"] for row in body_hit["semantic"]] == ["library"]
-    assert [row["name"] for row in query("cartography")["semantic"]] == ["library"]
-    # The stale row was a "build" vector; reusing it would recommend the skill for a query no
-    # current document matches, so a metadata-only vector must never be carried across.
-    assert query("build")["semantic"] == []
-    assert _indexed_chunks(home) == [
-        ("library", "", 0),
-        ("library", "references/notes.md", 0),
-    ]
-    assert _index_tables(home) == {"embeddings", "document_embeddings"}
-    assert _legacy_rows(home) == [legacy_row]
+        theirs.close()
+    assert rows == [("library", "", 0, "after", "voyage-4-large", "[1.0, 0.0, 0.0, 0.0]")]
+    assert (caches / "discovery.json").read_text() == "theirs"
 
 
 def test_reference_enumeration_failures_fail_closed_and_name_the_skill(
@@ -1523,7 +1493,7 @@ def test_warm_turns_reuse_certified_work_and_still_see_every_change(
     assert immediate == []  # unchanged: no write transaction on the serving path
 
     # A reader must not wait behind an unrelated writer holding the index write lock.
-    writer = real_connect(home / "cache/skills/semantic_index.sqlite", isolation_level=None)
+    writer = real_connect(home / "cache/skills/semantic_index-v2.sqlite", isolation_level=None)
     writer.execute("BEGIN IMMEDIATE")
     done = threading.Event()
     threading.Thread(target=lambda: (query("build"), done.set()), daemon=True).start()
@@ -1541,7 +1511,7 @@ def test_warm_turns_reuse_certified_work_and_still_see_every_change(
     # External rewrite of a stored vector, same row identity: must not be served from memory.
     skill_md.write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
     assert [row["name"] for row in query("build")["semantic"]] == ["steady"]
-    other = real_connect(home / "cache/skills/semantic_index.sqlite")
+    other = real_connect(home / "cache/skills/semantic_index-v2.sqlite")
     other.execute("UPDATE document_embeddings SET vector = ?", (json.dumps([0.0, 0.0, 0.0, 1.0]),))
     other.commit()
     other.close()
@@ -1562,7 +1532,7 @@ def _refresher(home: Path):
 
 
 def _identities(home: Path) -> dict[tuple[str, str, int], str]:
-    connection = sqlite3.connect(home / "cache/skills/semantic_index.sqlite")
+    connection = sqlite3.connect(home / "cache/skills/semantic_index-v2.sqlite")
     try:
         return {
             (name, document, chunk): identity
@@ -1675,7 +1645,7 @@ def test_provider_calls_never_hold_the_index_write_lock(
 
     def contend() -> None:
         other = sqlite3.connect(
-            home / "cache/skills/semantic_index.sqlite", timeout=0.2, isolation_level=None
+            home / "cache/skills/semantic_index-v2.sqlite", timeout=0.2, isolation_level=None
         )
         try:
             other.execute("BEGIN IMMEDIATE")
@@ -1724,7 +1694,7 @@ def test_profiles_sharing_a_library_share_paid_vectors(
         discover_plugins(force=True)
         assert [row["name"] for row in query("build")["semantic"]] == ["shared-lib"]
         assert len(embeddings.corpus_requests("build")) == first_corpus  # nothing re-embedded
-        assert (profile / "cache/skills/semantic_index.sqlite").exists()
+        assert (profile / "cache/skills/semantic_index-v2.sqlite").exists()
     finally:
         reset_hermes_home_override(token)
 
@@ -1863,7 +1833,7 @@ def test_restart_reads_parsed_vectors_from_the_binary_cache(
     )
     embeddings, query = _ready(home, monkeypatch)
     assert [row["name"] for row in query("build")["semantic"]] == ["steady"]
-    index = str(home / "cache/skills/semantic_index.sqlite")
+    index = str(home / "cache/skills/semantic_index-v2.sqlite")
     semantic = next(
         module for name, module in list(sys.modules.items())
         if name.endswith(".semantic") and index in getattr(module, "_GENERATIONS", {})
@@ -1967,7 +1937,7 @@ def test_first_turn_loads_stored_skills_without_embedding_documents(
     (directory / "SKILL.md").write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
     embeddings, query = _ready(home, monkeypatch)
     assert [row["name"] for row in query("build")["semantic"]] == ["steady"]
-    cache = home / "cache/skills/discovery.json"
+    cache = home / "cache/skills/discovery-v2.json"
     if not saved_discovery:
         cache.unlink(missing_ok=True)
     walks: list[int] = []
@@ -2022,7 +1992,7 @@ def test_restart_rejects_stale_or_malformed_discovery(
     directory, query, _embeddings = _library_with_reference(home, monkeypatch)
     assert query("cartography")["semantic"]
     plugin = _plugin(home)
-    path = home / "cache/skills/discovery.json"
+    path = home / "cache/skills/discovery-v2.json"
     payload = json.loads(path.read_text())
     if damage == "edit":
         (directory / "SKILL.md").write_text("---\nname: library\ndescription: Changed\n---\nBUILD steps.\n")
@@ -2401,7 +2371,7 @@ def test_project_skill_query_keeps_its_own_discovery_and_index(
     home = get_hermes_home()
     _embeddings, query, worker = _snapshot_library(home, monkeypatch)
     plugin = _plugin(home)
-    profile_index = home / "cache/skills/semantic_index.sqlite"
+    profile_index = home / "cache/skills/semantic_index-v2.sqlite"
     project = tmp_path / "project"
     (project / ".git").mkdir(parents=True)
     local = project / ".agents/skills/project-proof"
@@ -2425,19 +2395,19 @@ def test_project_skill_query_keeps_its_own_discovery_and_index(
 
     assert worker.tick() in {"ready", "refreshed"}
     profile_cache = plugin._CANDIDATE_CACHE
-    profile_discovery = (home / "cache/skills/discovery.json").read_bytes()
+    profile_discovery = (home / "cache/skills/discovery-v2.json").read_bytes()
     assert ("project-proof", "Project notes") in _semantic_rows(in_session(lambda: query("build")))
 
     def names(path: Path) -> set[str]:
         with sqlite3.connect(path) as connection:
             return {row[0] for row in connection.execute("SELECT name FROM document_embeddings")}
 
-    scoped = list((home / "cache/skills").glob("semantic_index-project-*.sqlite"))
+    scoped = list((home / "cache/skills").glob("semantic_index-v2-project-*.sqlite"))
     assert len(scoped) == 1 and "project-proof" in names(scoped[0])
     assert "project-proof" not in names(profile_index)
     assert plugin._CANDIDATE_CACHE is profile_cache
-    assert (home / "cache/skills/discovery.json").read_bytes() == profile_discovery
-    assert not list((home / "cache/skills").glob("discovery-*.json"))
+    assert (home / "cache/skills/discovery-v2.json").read_bytes() == profile_discovery
+    assert [path.name for path in (home / "cache/skills").glob("discovery*.json")] == ["discovery-v2.json"]
 
     def rows(path: Path) -> set[tuple]:
         with sqlite3.connect(path) as connection:
@@ -2516,7 +2486,7 @@ def test_worktrees_of_one_repo_share_its_project_index(
     assert ("project-proof", "Project notes") in _semantic_rows(ask(trees[0], "build"))
     assert ("project-proof", "Project notes") in _semantic_rows(ask(trees[1], "build"))
     assert ("branch-only", "Branch notes") in _semantic_rows(ask(trees[1], "deploy"))
-    indexes = list((home / "cache/skills").glob("semantic_index-project-*.sqlite"))
+    indexes = list((home / "cache/skills").glob("semantic_index-v2-project-*.sqlite"))
     assert len(indexes) == 1
 
     # Without the branch-only skill, a second worktree of the same content rewrites no rows.
@@ -2716,7 +2686,7 @@ def test_startup_cache_and_native_hooks_are_profile_scoped_a_b_a(
         try:
             discover_plugins(force=True)
             assert _recommended(_turn("walk through the build steps")) == [f"skill-{index}"]
-            saved = json.loads((homes[index] / "cache/skills/discovery.json").read_text())
+            saved = json.loads((homes[index] / "cache/skills/discovery-v2.json").read_text())
             assert [item["name"] for item in saved["candidates"]] == [f"skill-{index}"]
         finally:
             secret_scope.reset_secret_scope(secret)
@@ -2764,7 +2734,7 @@ def test_gateway_readiness_cold_a_does_not_stall_warm_b(monkeypatch, gateway_rea
     native = Path.read_text
 
     def held(path, *args, **kwargs):
-        if path == homes[0] / "cache/skills/discovery.json" and threading.current_thread().name == "hermes-skill-resolver-refresh":
+        if path == homes[0] / "cache/skills/discovery-v2.json" and threading.current_thread().name == "hermes-skill-resolver-refresh":
             entered.set()
             assert release.wait(30)
         return native(path, *args, **kwargs)
@@ -2868,6 +2838,46 @@ def test_a_shared_store_failure_backs_off_instead_of_re_embedding(
     finally:
         shared.write_bytes(stored)
     assert "- steady (score 1.00, semantic): Steady notes" in _turn("walk me through the telemetry steps").splitlines()
+
+
+def test_the_shared_store_appears_with_its_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process of the version before can look at the shared store while this one creates it. It
+    takes a store without tables for an unreadable one, and then refuses its first message."""
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    store = home / "cache/skills/shared_vectors.sqlite"
+    connect = sqlite3.connect
+    seen: list[str] = []
+
+    def look_after_each_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        if store.exists():
+            reader = connect(f"file:{store}?mode=ro", uri=True)
+            try:
+                reader.execute("SELECT key FROM vectors").fetchone()
+            except sqlite3.OperationalError as error:
+                seen.append(str(error))
+            finally:
+                reader.close()
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", look_after_each_connect)
+    _snapshot_library(home, monkeypatch)
+    assert store.exists() and seen == []
+
+
+def test_a_start_beside_an_unfinished_shared_store_serves_its_first_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The version before creates the store first and its tables after that. A start in between
+    finds a store in which nothing is stored yet, not an unreadable one."""
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    store = home / "cache/skills/shared_vectors.sqlite"
+    store.parent.mkdir(parents=True)
+    store.touch()
+    _embeddings, query, _worker = _snapshot_library(home, monkeypatch)
+    assert {row["name"] for row in query("build")["semantic"]} == {"steady", "spare"}
 
 
 def test_a_turn_does_not_recommend_a_skill_disabled_for_its_platform(

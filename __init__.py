@@ -279,7 +279,11 @@ _DISCOVERY_LOCK = threading.Lock()
 _SCAN_LOCK = _process_scan_lock()
 
 
-_DISCOVERY_VERSION = 2  # of the saved file: another version is discarded and discovered again
+# How this version stores its index and its saved discovery, and part of their file names. A process
+# keeps the version it started with, so after an update two versions work side by side until the
+# older processes end. One that stores anything differently raises this and gets files of its own:
+# in one file, each would undo the other's rows and take its writes for changes of its own.
+_LAYOUT = 2
 # Between saves of a discovery that was only updated: writing it takes longer than several updates,
 # and a process that starts from an older one updates it the same way.
 _SAVE_SECONDS = 600.0
@@ -332,7 +336,7 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
         digest = payload.pop("digest")
         if not isinstance(digest, str) or digest != _discovery_digest(payload):
             raise ValueError("Invalid discovery digest")
-        if type(payload["version"]) is not int or payload["version"] != _DISCOVERY_VERSION:
+        if type(payload["version"]) is not int or payload["version"] != _LAYOUT:
             raise ValueError("Invalid discovery version")
         raw_key = _saved_sequence(payload["key"], 5)
         plugins = []
@@ -428,12 +432,12 @@ def _index_path(home: Path, project: Sequence[object]) -> Path:
     skill directories a branch has or where they resolve. Rows are keyed by content identity, so
     worktrees with the same skills reuse them."""
     if not project:
-        return home / "cache/skills/semantic_index.sqlite"
+        return home / f"cache/skills/semantic_index-v{_LAYOUT}.sqlite"
     from agent.skill_utils import find_project_root
 
     root = find_project_root()
     repo = [str(_main_checkout(root))] if root is not None else sorted(map(str, project))
-    return home / f"cache/skills/semantic_index{_scope_suffix(repo)}.sqlite"
+    return home / f"cache/skills/semantic_index-v{_LAYOUT}{_scope_suffix(repo)}.sqlite"
 
 
 def _cached_discovery(project: tuple[str, ...]):
@@ -569,7 +573,7 @@ def _save_discovery(path: Path, entry: _Discovery) -> None:
     key, manifest, recorded, candidates = entry
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": _DISCOVERY_VERSION, "key": key, "manifest": manifest,
+        payload = {"version": _LAYOUT, "key": key, "manifest": manifest,
                    "recorded": recorded, "candidates": [asdict(item) for item in candidates]}
         atomic_json_write(path, {**payload, "digest": _discovery_digest(payload)})
         _SAVED_STATE[str(path)] = _stat_key(str(path))
@@ -599,7 +603,7 @@ def _candidates() -> tuple[SkillCandidate, ...]:
         entry = _updated(cached, roots) if cached is not None and cached[0] == key else None
         # A project scope keeps discovery in memory only: each Kanban card is a new process in a new
         # worktree, so a saved file would never be read again and would leave one per card.
-        path = home / "cache/skills/discovery.json"
+        path = home / f"cache/skills/discovery-v{_LAYOUT}.json"
         state = _stat_key(str(path))
         if entry is None and not project and (cached is None or _SAVED_STATE.get(str(path)) != state):
             saved = _read_discovery(path)
@@ -2110,7 +2114,7 @@ class _Refresher:
         self.ctx = ctx
         self.home = get_hermes_home()
         self.key = hermes_home_key(self.home)
-        self.path = self.home / "cache/skills/semantic_index.sqlite"
+        self.path = _index_path(self.home, ())
         interval = _setting(ctx, "refresh.interval_seconds", 30) or 30
         if not isinstance(interval, (int, float, str)):
             raise TypeError(f"refresh.interval_seconds must be a number, not {type(interval).__name__}")
