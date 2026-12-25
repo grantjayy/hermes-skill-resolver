@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 import contextvars
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 from hashlib import sha256
 import copy
 import json
@@ -204,6 +206,22 @@ def _record(manifest: tuple[tuple, ...]) -> tuple:
     )
 
 
+def _same_place(now: tuple, before: tuple) -> bool:
+    """Whether two stats of a path show the same object with the same rights, reached the same way."""
+    return now[1:3] == before[1:3] and now[6:] == before[6:]
+
+
+def _unwatched(manifest: Sequence[tuple], recorded: Sequence[tuple]) -> str | None:
+    """A recorded entry that has no row of its own. It came back between the walk and the record,
+    so nothing would notice an edit to it, and its absence would pass as a removal."""
+    paths = {row[0] for row in manifest}
+    for (directory, _is_dir, _full), (_key, names) in zip(manifest, recorded):
+        for name in names or ():
+            if (path := os.path.join(directory, name)) not in paths:
+                return path
+    return None
+
+
 def _still_valid(manifest: tuple[tuple, ...], recorded: tuple) -> bool:
     for (path, is_dir, full), (key, names) in zip(manifest, recorded):
         current = _stat_key(path)
@@ -211,9 +229,9 @@ def _still_valid(manifest: tuple[tuple, ...], recorded: tuple) -> bool:
             continue
         if not is_dir:
             return False
-        # Same directory, different metadata: fine only if no relevant entry was added, removed
+        # Same directory, different times: fine only if no relevant entry was added, removed
         # or renamed (relevant files themselves are checked by their own manifest rows).
-        if current[1:3] != key[1:3] or _relevant_entries(path, full) != names:
+        if not _same_place(current, key) or _relevant_entries(path, full) != names:
             return False
     return True
 
@@ -231,7 +249,7 @@ def _scan_change(manifest: tuple[tuple, ...], before: tuple, roots: Collection[s
         current = _stat_key(path)
         if current == key and (not is_dir or _relevant_entries(path, full) == names):
             continue
-        if is_dir and path in roots and current[1:3] == key[1:3] and _relevant_entries(path, full) == names:
+        if is_dir and path in roots and _same_place(current, key) and _relevant_entries(path, full) == names:
             continue
         return path
     return None
@@ -259,6 +277,15 @@ _PROJECT_CACHE_LIMIT = 4
 _PROJECT_CANDIDATE_CACHE: dict[tuple[str, ...], tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, ...]]] = {}
 _DISCOVERY_LOCK = threading.Lock()
 _SCAN_LOCK = _process_scan_lock()
+
+
+_DISCOVERY_VERSION = 2  # of the saved file: another version is discarded and discovered again
+# Between saves of a discovery that was only updated: writing it takes longer than several updates,
+# and a process that starts from an older one updates it the same way.
+_SAVE_SECONDS = 600.0
+# The saved file as this process last wrote or read it, so that it is read again only when another
+# process has replaced it.
+_SAVED_STATE: dict[str, tuple] = {}
 
 
 def _saved_sequence(value: object, length: int | None = None) -> list:
@@ -305,7 +332,7 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
         digest = payload.pop("digest")
         if not isinstance(digest, str) or digest != _discovery_digest(payload):
             raise ValueError("Invalid discovery digest")
-        if type(payload["version"]) is not int or payload["version"] != 1:
+        if type(payload["version"]) is not int or payload["version"] != _DISCOVERY_VERSION:
             raise ValueError("Invalid discovery version")
         raw_key = _saved_sequence(payload["key"], 5)
         plugins = []
@@ -334,9 +361,9 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
         candidates = []
         identifiers: set[str] = set()
         for item in _saved_sequence(payload["candidates"]):
-            if not isinstance(item, dict) or set(item) != {"name", "description", "triggers", "documents", "anti_triggers", "category"}:
+            if not isinstance(item, dict) or set(item) != {"name", "description", "triggers", "documents", "anti_triggers", "category", "directory", "head", "unique"}:
                 raise ValueError("Invalid discovery candidate")
-            if not all(isinstance(item[field], str) for field in ("name", "description", "category")):
+            if not all(isinstance(item[field], str) for field in ("name", "description", "category", "directory", "head")) or type(item["unique"]) is not bool:
                 raise ValueError("Invalid discovery candidate text")
             if not item["name"] or item["name"] in identifiers:
                 raise ValueError("Invalid discovery candidate identity")
@@ -356,7 +383,8 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
             if "" not in paths:
                 raise ValueError("Missing discovery main document")
             candidates.append(SkillCandidate(item["name"], item["description"], _saved_strings(item["triggers"]),
-                                             tuple(documents), _saved_strings(item["anti_triggers"]), item["category"]))
+                                             tuple(documents), _saved_strings(item["anti_triggers"]), item["category"],
+                                             item["directory"], item["head"], item["unique"]))
         return key, tuple(manifest), tuple(recorded), tuple(candidates)
     except FileNotFoundError:
         return None
@@ -428,13 +456,135 @@ def _store_discovery(project: tuple[str, ...], entry) -> None:
         _CANDIDATE_CACHE = entry
 
 
+def _above(path: str, folders: Collection[str]) -> list[str]:
+    """Those of *folders* that are *path* or hold it, nearest first."""
+    found = []
+    while path != (parent := os.path.dirname(path)):
+        if path in folders:
+            found.append(path)
+        path = parent
+    return found
+
+
+def _reread(item: SkillCandidate, *, body: bool, references: bool) -> SkillCandidate | None:
+    """*item* with the text its files hold now; None when its SKILL.md changed above the body."""
+    from tools.skills_tool import _parse_frontmatter, _read_skill_text, _skill_reference_documents
+
+    def document(path: str, text: str, start: int) -> SkillDocument:
+        return SkillDocument(path, sha256(text.encode("utf-8")).hexdigest(), text, start)
+
+    folder = Path(item.directory)
+    main, *others = item.documents
+    if body:
+        text = _read_skill_text(folder / "SKILL.md")
+        frontmatter, own = _parse_frontmatter(text)
+        if _head_digest(text, own) != item.head or not frontmatter.get("description"):
+            return None  # without a description in the frontmatter, native discovery takes it from the body
+        main = document("", main.text[:main.start] + own, main.start)
+    if references:
+        known = {other.path: other for other in others}
+        others = [
+            known[path] if path in known and known[path].text == text
+            else document(path, text, len(text) - len(_parse_frontmatter(text)[1]))
+            for path, text in _skill_reference_documents(item.name, folder)
+        ]
+    return replace(item, documents=(main, *others))
+
+
+_Discovery = tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, ...]]
+
+
+def _updated(entry: _Discovery, roots: Collection[str]) -> _Discovery | None:
+    """*entry* brought up to date when all that changed since is text of skills that it lists: the
+    body of a SKILL.md, or files under a skill's ``references``. Native discovery takes everything
+    else it says about a skill from the frontmatter and the folder names, so such an edit replaces
+    documents and nothing more. None for anything else, or when in doubt: that needs native
+    discovery."""
+    key, manifest, recorded, candidates = entry
+    skill_files = {path for path, is_dir, _full in manifest if not is_dir and os.path.basename(path) == "SKILL.md"}
+    folders = {os.path.dirname(path) for path in skill_files}
+    # Only files without a rival for a name, and only folders that supply one listed skill: an edit
+    # elsewhere can change which skills there are, or concerns more than one of them.
+    shared = Counter(item.directory for item in candidates)
+    listed = {item.directory: index for index, item in enumerate(candidates) if item.unique and shared[item.directory] == 1}
+    rows = dict(zip(manifest, recorded))
+    bodies: set[str] = set()
+    references: set[str] = set()
+    for row, (before, names) in zip(manifest, recorded):
+        path, is_dir, full = row
+        now = _stat_key(path)
+        if now == before:
+            continue
+        if full or before[-1] is not None:
+            return None  # a trusted project, where native discovery checks each file; or a link, or nothing, before
+        entries = _relevant_entries(path, full) if is_dir else None
+        if is_dir and entries == names and _same_place(now, before):
+            rows[row] = (now, names)  # what is inside has rows of its own
+            continue
+        gone = now[1] == "missing"
+        if not gone and (now[-1] is not None or now[6:] != before[6:] or (is_dir and not _same_place(now, before))):
+            return None  # other rights, a link, or another folder in its place
+        owners = _above(path, folders)
+        inside = {folder for folder in owners if f"{path}/".startswith(f"{folder}/references/")}
+        if inside and inside <= listed.keys() and path not in skill_files:
+            references |= inside
+        elif path in skill_files and not inside and not gone and owners[0] in listed:
+            bodies.add(owners[0])
+            rows[row] = (now, None)
+        elif is_dir and path in listed and set(entries or ()) ^ set(names or ()) == {"references"}:
+            references.add(path)
+            rows[row] = (now, entries)
+        else:
+            return None
+    if references:
+        trees = [f"{folder}/references" for folder in references]
+        within = tuple(f"{tree}/" for tree in trees)
+        rows = {row: state for row, state in rows.items() if not f"{row[0]}/".startswith(within)}
+        found = _dependency_manifest([tree for tree in trees if os.path.lexists(tree)], set())
+        states = _record(found)
+        if any(state[-1] is not None for state, _names in states):
+            return None  # a link, which native discovery may not follow, or something that is gone again
+        rows.update(zip(found, states))
+        if skill_files != {path for path, is_dir, _full in rows if not is_dir and os.path.basename(path) == "SKILL.md"}:
+            return None
+    result = list(candidates)
+    for folder in bodies | references:
+        try:
+            item = _reread(result[listed[folder]], body=folder in bodies, references=folder in references)
+        except Exception:  # native discovery reports what is wrong with the file
+            return None
+        if item is None:
+            return None
+        result[listed[folder]] = item
+    manifest, recorded = tuple(rows), tuple(rows.values())
+    # A writer at work: a text just read may be gone again, or no longer be one to serve.
+    if _unwatched(manifest, recorded) or _scan_change(manifest, recorded, roots) or _library_state()[0] != key:
+        return None
+    return key, manifest, recorded, candidates if result == list(candidates) else tuple(result)
+
+
+def _save_discovery(path: Path, entry: _Discovery) -> None:
+    from utils import atomic_json_write
+
+    key, manifest, recorded, candidates = entry
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"version": _DISCOVERY_VERSION, "key": key, "manifest": manifest,
+                   "recorded": recorded, "candidates": [asdict(item) for item in candidates]}
+        atomic_json_write(path, {**payload, "digest": _discovery_digest(payload)})
+        _SAVED_STATE[str(path)] = _stat_key(str(path))
+    except Exception as error:
+        logger.warning("skill_discovery cache_write_failed: %s", type(error).__name__)
+
+
 def _candidates() -> tuple[SkillCandidate, ...]:
     """Native fresh discovery, reused only while every dependency is provably unchanged.
 
     The dependency manifest is recorded around a full discovery; a later query re-stats those
-    exact paths (no directory walk). Any difference -- a file edit, an added/removed/renamed
-    entry (its directory's metadata changes), a permission change, a new root, config or platform
-    rule -- runs full native discovery again before anything is served."""
+    exact paths (no directory walk). When only text of known skills changed since, that text is
+    read again (see `_updated`). Any other difference -- an added, removed or renamed skill, new
+    frontmatter, a permission change, a new root, config or platform rule -- runs full native
+    discovery again before anything is served."""
     home = get_hermes_home()
     key, roots = _library_state()
     project = tuple(key[1])
@@ -445,15 +595,25 @@ def _candidates() -> tuple[SkillCandidate, ...]:
         cached = _cached_discovery(project)
         if cached is not None and cached[0] == key and _still_valid(cached[1], cached[2]):
             return cached[3]
+        started = time.monotonic()
+        entry = _updated(cached, roots) if cached is not None and cached[0] == key else None
         # A project scope keeps discovery in memory only: each Kanban card is a new process in a new
         # worktree, so a saved file would never be read again and would leave one per card.
         path = home / "cache/skills/discovery.json"
-        saved = None if project else _read_discovery(path)
-        if saved is not None:
-            if saved[0] == key and _still_valid(saved[1], saved[2]):
-                _store_discovery(project, saved)
-                return saved[3]
-            logger.info("skill_discovery cache_rejected: stale")
+        state = _stat_key(str(path))
+        if entry is None and not project and (cached is None or _SAVED_STATE.get(str(path)) != state):
+            saved = _read_discovery(path)
+            _SAVED_STATE[str(path)] = state
+            if saved is not None and saved[0] == key:
+                entry = saved if _still_valid(saved[1], saved[2]) else _updated(saved, roots)
+            if saved is not None and entry is None:
+                logger.info("skill_discovery cache_rejected: stale")
+        if entry is not None:
+            _store_discovery(project, entry)
+            logger.info("skill_discovery updated ms=%.1f", (time.monotonic() - started) * 1000)
+            if not project and (state[1] == "missing" or time.time() - state[3] / 1e9 > _SAVE_SECONDS):
+                _save_discovery(path, entry)
+            return entry[3]
         full_roots = {str(p) for p in key[1]}
         root_set = set(roots)
         result: tuple[SkillCandidate, ...] = ()
@@ -468,7 +628,7 @@ def _candidates() -> tuple[SkillCandidate, ...]:
                     result = _discover_candidates()
                 except SkillDiscoveryFailed as error:
                     failure = error
-                changed = _scan_change(manifest, before, root_set)
+                changed = _unwatched(manifest, before) or _scan_change(manifest, before, root_set)
             if changed is None and _library_state()[0] != key:
                 changed = "<library roots or configuration>"
             if changed is not None:
@@ -480,17 +640,11 @@ def _candidates() -> tuple[SkillCandidate, ...]:
                 continue
             if failure is not None:
                 raise failure  # the library held still: a real defect
-            _store_discovery(project, (key, manifest, before, result))
-            if project:
-                return result
-            try:
-                from utils import atomic_json_write
-                path.parent.mkdir(parents=True, exist_ok=True)
-                payload = {"version": 1, "key": key, "manifest": manifest,
-                           "recorded": before, "candidates": [asdict(item) for item in result]}
-                atomic_json_write(path, {**payload, "digest": _discovery_digest(payload)})
-            except Exception as error:
-                logger.warning("skill_discovery cache_write_failed: %s", type(error).__name__)
+            entry = (key, manifest, before, result)
+            _store_discovery(project, entry)
+            logger.info("skill_discovery scanned ms=%.1f", (time.monotonic() - started) * 1000)
+            if not project:
+                _save_discovery(path, entry)
             return result
         # The library kept changing through every attempt: the last scan may mix old and new
         # files, and indexing it could delete rows that are still valid. Fail closed.
@@ -517,22 +671,19 @@ _Triggers = tuple[tuple[SkillCandidate, tuple[_Phrase, ...]], ...]
 _CASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
 
 
+@lru_cache(maxsize=16384)
+def _phrase(text: str) -> _Phrase:
+    pattern = re.compile(r"(?<![\w-])" + re.escape(text) + r"(?![\w-])", re.IGNORECASE)
+    return text.lower() if text.isascii() else None, pattern
+
+
 def _compiled_triggers(candidates: tuple[SkillCandidate, ...]) -> _Triggers:
     """Each skill's name and declared triggers as whole-phrase patterns, compiled once per
     candidate set. Only inline skill_query reads this cache; turns use their snapshot's."""
     cached = _TRIGGER_CACHE.get("value")
     if cached is not None and cached[0] is candidates:
         return cached[1]
-    compiled = tuple(
-        (item, tuple(
-            (
-                phrase.lower() if phrase.isascii() else None,
-                re.compile(r"(?<![\w-])" + re.escape(phrase) + r"(?![\w-])", re.IGNORECASE),
-            )
-            for phrase in (item.name, *item.triggers)
-        ))
-        for item in candidates
-    )
+    compiled = tuple((item, tuple(map(_phrase, (item.name, *item.triggers)))) for item in candidates)
     _TRIGGER_CACHE["value"] = (candidates, compiled)
     return compiled
 
@@ -563,11 +714,12 @@ def _exact_hits(triggers: _Triggers, text: str) -> dict[str, str]:
     return hits
 
 
-def _skill_files(names: Sequence[str]) -> dict[str, Path]:
+def _skill_files(names: Sequence[str]) -> dict[str, tuple[Path, bool]]:
     """The SKILL.md native discovery read for each name, located exactly as
     ``_fresh_skill_metadata`` locates it: the plugin registry for qualified names, else the
     one-pass unambiguous resolver, else full native ``locate_skill`` resolution. The listing
-    carries no path and no frontmatter beyond triggers, and anti-triggers live there."""
+    carries no path and no frontmatter beyond triggers, and anti-triggers live there. The flag tells
+    the files that no other file rivals for a name, so that an edit cannot win or lose them one."""
     from hermes_cli.plugins import get_plugin_manager
     from tools.skills_tool import _fresh_unambiguous_resolver
 
@@ -578,11 +730,15 @@ def _skill_files(names: Sequence[str]) -> dict[str, Path]:
     project_dirs = [directory for tier, directory in roots if tier == TIER_PROJECT]
     manager = get_plugin_manager()
     resolve = _fresh_unambiguous_resolver(project_dirs, directories)
-    found: dict[str, Path] = {}
+    found: dict[str, tuple[Path, bool]] = {}
     for name in names:
         path = manager.find_plugin_skill(name) if ":" in name else None
+        unique = False
         if path is None:
             hit = resolve(name)
+            # A SKILL.md answers to its folder's name as well as to its own, and where another file
+            # claims either, native discovery compares their whole text.
+            unique = hit is not None and resolve(hit[0].name) is not None
             if hit is None:
                 error, _directory, located = locate_skill(name, None, roots)
                 hit = (None, located) if error is None and located is not None else None
@@ -590,7 +746,7 @@ def _skill_files(names: Sequence[str]) -> dict[str, Path]:
         if path is None:
             # Discovery listed this name moments ago; losing it now is a concurrent write.
             raise SkillLibraryChanging(f"Skill {name!r} moved during discovery; retry shortly")
-        found[name] = Path(path)
+        found[name] = Path(path), unique
     return found
 
 
@@ -614,6 +770,10 @@ def _anti_trigger_phrases(name: str, frontmatter: Mapping[str, object]) -> tuple
         logger.warning("hermes-skill-resolver skill=%s anti_triggers is not a list of text (%s); ignored", name, type(value).__name__)
         return ()
     return tuple(dict.fromkeys(phrase for phrase in (item.strip().lower() for item in value) if phrase))
+
+
+def _head_digest(text: str, body: str) -> str:
+    return sha256(text.removesuffix(body).encode("utf-8")).hexdigest()
 
 
 def _discover_candidates() -> tuple[SkillCandidate, ...]:
@@ -644,7 +804,9 @@ def _discover_candidates() -> tuple[SkillCandidate, ...]:
         if not isinstance(documents, list) or not documents:
             raise SkillDiscoveryFailed("Native skill metadata has no indexable documents")
         try:
-            frontmatter, skill_body = _parse_frontmatter(_read_skill_text(files[name]))
+            file, unique = files[name]
+            text = _read_skill_text(file)
+            frontmatter, skill_body = _parse_frontmatter(text)
         except OSError as error:
             raise SkillLibraryChanging(f"Skill {name!r} became unreadable during discovery ({type(error).__name__})") from error
         parsed: list[SkillDocument] = []
@@ -672,6 +834,7 @@ def _discover_candidates() -> tuple[SkillCandidate, ...]:
                 name, description, tuple(triggers), tuple(parsed),
                 _anti_trigger_phrases(name, frontmatter),
                 row.get("category") if isinstance(row.get("category"), str) else "",
+                str(file.parent), _head_digest(text, skill_body), unique,
             )
         )
     return tuple(result)

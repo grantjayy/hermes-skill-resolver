@@ -155,7 +155,9 @@ The worker discovers the library outside any session. Before injecting, a turn d
 
 Each profile runs one background worker. It is the only part that rediscovers the library and refreshes the index. A successful `skill_manage` write wakes it through `post_tool_call`. A jittered poll every `refresh.interval_seconds` catches other edits. At startup it publishes from the stored index when the index matches the library. Otherwise it refreshes at once.
 
-Each profile saves validated discovery in `cache/skills/discovery.json`. A restart reuses it only when the library key and dependency metadata match. Malformed cache data logs `cache_rejected`. A failed cache write logs `cache_write_failed`.
+Most edits touch only the text of a skill: the body of its `SKILL.md` or a file under its `references/`. Such an edit does not rediscover the library. The worker checks the metadata of every watched file, reads the changed files again and replaces those documents. It logs `skill_discovery updated ms=<time>`. Everything else runs native discovery again and logs `skill_discovery scanned ms=<time>`: new frontmatter, an added, removed or renamed skill, a file outside `references/`, other permissions, a folder that was replaced or is a link, a skill whose name another file claims too, a changed config or root, any change in a trusted project, and a library or config that changes while it is read.
+
+Each profile saves validated discovery in `cache/skills/discovery.json`, after every scan and otherwise at most every 10 minutes. A restart reuses it when the library key matches, and brings its text up to date the same way. Saved data that needs a scan or is malformed logs `cache_rejected`. A failed cache write logs `cache_write_failed`.
 
 A discovery failure keeps the last snapshot and logs the skill, path and error class. A library that changes during a scan keeps the snapshot and retries after a pause. The pause doubles per attempt, from 1.5 seconds up to the poll interval. Each discarded scan logs `skill_discovery scan_discarded attempt=<n> ms=<scan time> changed=<first path that moved>`. Profiles in one gateway process scan one at a time.
 

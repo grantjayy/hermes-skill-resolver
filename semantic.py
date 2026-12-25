@@ -88,6 +88,9 @@ class SkillCandidate:
     # Built at discovery, never on a turn: anti-trigger phrases already lowercased and stripped.
     anti_triggers: tuple[str, ...] = ()
     category: str = ""  # the native listing's category; shown on recommendations only
+    directory: str = ""  # the folder that holds its SKILL.md
+    head: str = ""  # digest of that file up to its body: every field but *documents* comes from it
+    unique: bool = False  # no other file claims a name that its SKILL.md answers to
 
 
 @dataclass(frozen=True)
