@@ -21,7 +21,7 @@ import stat as stat_module
 import sys
 import threading
 import time
-from typing import Literal, cast
+from typing import Any, Literal, cast
 import uuid
 
 import httpx
@@ -265,17 +265,13 @@ def _scan_change(manifest: tuple[tuple, ...], before: tuple, roots: Collection[s
     return None
 
 
-def _process_scan_lock() -> threading.Lock:
-    """One discovery scan at a time in this process. Every profile in a gateway imports its own
-    copy of this module, so a module global would give each profile its own lock. Profiles share
-    one library, and parallel scans each took many times longer than a lone scan, which let
-    library writes land inside nearly every scan."""
+def _process_state() -> dict[str, Any]:
+    """What all profiles of a gateway share. Every one of them imports its own copy of this module,
+    so a module global would be one per profile."""
     import types
 
-    shared = sys.modules.setdefault(
-        "_hermes_skill_recommendations_process", types.ModuleType("_hermes_skill_recommendations_process"),
-    )
-    return shared.__dict__.setdefault("scan_lock", threading.Lock())
+    name = "_hermes_skill_recommendations_process"
+    return sys.modules.setdefault(name, types.ModuleType(name)).__dict__
 
 
 _CANDIDATE_CACHE: tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, ...]] | None = None
@@ -286,9 +282,10 @@ _CANDIDATE_CACHE: tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, 
 _PROJECT_CACHE_LIMIT = 4
 _PROJECT_CANDIDATE_CACHE: dict[tuple[str, ...], tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, ...]]] = {}
 _DISCOVERY_LOCK = threading.Lock()
-_SCAN_LOCK = _process_scan_lock()
+# One discovery scan at a time in this process. Profiles share one library, and parallel scans each
+# took many times longer than a lone scan, which let library writes land inside nearly every scan.
+_SCAN_LOCK: threading.Lock = _process_state().setdefault("scan_lock", threading.Lock())
 _SCAN_SWITCH_INTERVAL = 0.0005
-_usual_switch_interval = 0.0
 
 
 @contextmanager
@@ -298,16 +295,15 @@ def _short_switch_interval() -> Iterator[None]:
     get it back: native discovery that takes 1.2 seconds alone took 3 minutes beside two of them,
     and 9 seconds with this interval. The other waiting threads get their turn sooner as well.
 
-    Hermes does the same for its MCP discovery. If the two overlap, that one can put this interval
-    back after the scan has ended, so the next scan restores the longest interval seen."""
-    global _usual_switch_interval
-    now = sys.getswitchinterval()
-    _usual_switch_interval = max(_usual_switch_interval, now)
-    sys.setswitchinterval(min(now, _SCAN_SWITCH_INTERVAL))
+    Hermes does the same for its MCP discovery, and each of the two can end while the other still
+    runs. So a scan leaves the longest interval that is set now or that a scan here ever found."""
+    state = _process_state()
+    usual = state["switch_interval"] = max(state.get("switch_interval", 0.0), sys.getswitchinterval())
+    sys.setswitchinterval(min(usual, _SCAN_SWITCH_INTERVAL))
     try:
         yield
     finally:
-        sys.setswitchinterval(_usual_switch_interval)
+        sys.setswitchinterval(max(usual, sys.getswitchinterval()))
 
 
 # How this version stores its index and its saved discovery, and part of their file names. A process

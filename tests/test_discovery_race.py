@@ -126,25 +126,31 @@ class DiscoveryRaceTests(unittest.TestCase):
             self.assertEqual(self.tick(), "refreshed")
         self.assertEqual([line for line in logs.output if "scan_discarded" in line], [])
 
-    def test_a_scan_shortens_the_switch_interval_and_puts_it_back(self) -> None:
-        usual, seen = sys.getswitchinterval(), []
-        self.addCleanup(sys.setswitchinterval, usual)
-        unreadable = self.references / "gone.md"
+    def test_a_scan_shortens_the_switch_interval_only_for_itself(self) -> None:
+        # Hermes shortens it as well, for its MCP discovery, and puts back what it found. Here that
+        # begins before a scan and ends during it, then begins during one and ends after it.
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        skill, scans = self.references.parent / "SKILL.md", iter(range(9))
+        usual, short = 0.02, 0.0005  # longer than any scan before has found
+        during: list[float] = []
 
-        def look() -> str:
-            seen.clear()
-            with self.native_each(lambda: seen.append(sys.getswitchinterval()), lambda: None):
-                return self.tick()
+        def after_a_scan(begin: Callable[[], object]) -> float:
+            skill.write_text(skill.read_text().replace("---\n", f"---\nscan-{next(scans)}: yes\n", 1))
+            with self.native_each(begin, lambda: during.append(sys.getswitchinterval())):
+                self.assertIn(self.tick(), {"ready", "refreshed"})
+            return sys.getswitchinterval()
 
-        self.edit_library()
-        self.assertEqual(look(), "refreshed")
-        self.assertLess(max(seen), usual / 5)
-        self.assertEqual(sys.getswitchinterval(), usual)
+        sys.setswitchinterval(short)
+        self.assertEqual(after_a_scan(lambda: sys.setswitchinterval(usual)), usual)
+        during.clear()
+        self.assertEqual(after_a_scan(lambda: None), usual)
+        self.assertEqual(during, [short])
+        sys.setswitchinterval(short)
+        self.assertEqual(after_a_scan(lambda: None), usual)
 
-        # Hermes shortens it as well for a while, and can put back what it found during a scan.
-        sys.setswitchinterval(seen[0])
-        unreadable.symlink_to(self.references / "missing.md")
-        self.assertEqual(look(), "discovery_failed")
+        (self.references / "gone.md").symlink_to(self.references / "missing.md")
+        with self.native_each(lambda: None, lambda: None):
+            self.assertEqual(self.tick(), "discovery_failed")
         self.assertEqual(sys.getswitchinterval(), usual)
 
     def test_folder_that_appears_and_vanishes_inside_a_skill_still_discards_the_scan(self) -> None:
