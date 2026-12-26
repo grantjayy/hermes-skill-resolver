@@ -1859,6 +1859,89 @@ def test_restart_reads_parsed_vectors_from_the_binary_cache(
     assert parses  # the bad cache entry was ignored and the JSON parsed again
 
 
+def test_a_loaded_index_holds_each_vector_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every process that answers lookups loads the whole index, so a second copy of the vectors
+    costs its size once per process."""
+    import gc
+    import sys
+    import tracemalloc
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    directory = home / "skills/steady"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
+    _embeddings, query = _ready(home, monkeypatch)
+    assert [row["name"] for row in query("build")["semantic"]] == ["steady"]
+    live = str(home / "cache/skills/semantic_index-v2.sqlite")
+    semantic = next(
+        module for name, module in list(sys.modules.items())
+        if name.endswith(".semantic") and live in getattr(module, "_GENERATIONS", {})
+    )
+    path = home / "copy/cache/skills/semantic_index.sqlite"
+    path.parent.mkdir(parents=True)
+    size, width = 1200, 512  # more rows than one read takes
+
+    def distinct(row: int) -> str:  # equal vectors share one cache entry and would hide a second copy
+        vector = [0.0] * width
+        vector[row % width], vector[(row + row // width + 1) % width] = 0.6, 0.8
+        return json.dumps(vector)
+
+    rows = [(f"skill-{row}", "", 0, f"identity-{row}", "voyage-4-large", distinct(row)) for row in range(size)]
+    assert len({row[5] for row in rows}) == size
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE document_embeddings (name TEXT NOT NULL, document TEXT NOT NULL, chunk INTEGER NOT NULL, "
+        "identity TEXT NOT NULL, model TEXT NOT NULL, vector TEXT NOT NULL, PRIMARY KEY (name, document, chunk))"
+    )
+    connection.executemany("INSERT INTO document_embeddings VALUES (?, ?, ?, ?, ?, ?)", rows)
+    connection.commit()
+    connection.close()
+    keys = tuple(row[:4] for row in rows)
+    semantic._load_generation(path, keys, "voyage-4-large")  # parses the JSON and fills the binary cache
+    semantic._PARSED.pop(str(path))
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        generation = semantic._load_generation(path, keys, "voyage-4-large")
+        gc.collect()
+        held, _peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert held < 1.5 * size * width * 8
+
+    parses: list[int] = []
+    real = semantic._parse_json_vector
+    monkeypatch.setattr(semantic, "_parse_json_vector", lambda raw: (parses.append(1), real(raw))[1])
+    again = semantic._load_generation(path, keys, "voyage-4-large")
+    assert parses == []
+    for loaded in (generation, again):
+        assert loaded.names == tuple(row[0] for row in rows)
+        assert [list(vector) for vector in loaded.matrix] == [json.loads(row[5]) for row in rows]
+
+
+def test_lookups_start_on_a_hermes_without_the_light_memory_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Older versions know no ``collect=False``. The memory stays with the process there."""
+    from hermes_cli import mem_trim
+    from hermes_constants import get_hermes_home
+
+    calls: list[str] = []
+
+    def older(*, force: bool = False, reason: str = "", cooldown_seconds: float | None = None) -> bool:
+        calls.append(reason)
+        return True
+
+    monkeypatch.setattr(mem_trim, "trim_memory", older)
+    home = get_hermes_home()
+    directory = home / "skills/steady"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
+    _embeddings, query = _ready(home, monkeypatch)
+    assert [row["name"] for row in query("build")["semantic"]] == ["steady"]
+    assert calls == []
+
+
 def test_a_turn_after_a_skill_write_serves_the_published_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

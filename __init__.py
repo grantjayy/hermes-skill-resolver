@@ -2108,6 +2108,16 @@ def _profile_voyage_key(home: Path) -> str:
     return key if isinstance(key, str) else ""
 
 
+def _release_freed_memory() -> None:
+    """Hand the memory that loading an index freed back to the system. Parsing the saved discovery
+    and the vectors takes several times what stays, and glibc keeps the rest for the process."""
+    try:
+        from hermes_cli.mem_trim import trim_memory
+        trim_memory(reason="skill index loaded", collect=False)
+    except (ImportError, TypeError):
+        return  # a Hermes version without it, or one that always runs a full collection with it
+
+
 class _Refresher:
     def __init__(self, ctx: PluginContext) -> None:
         import random
@@ -2173,6 +2183,7 @@ class _Refresher:
                 "skill_warmup vectors=%d ms=%.1f",
                 len(generation.names) if generation is not None else 0, (time.monotonic() - started) * 1000,
             )
+            _release_freed_memory()
         except SkillLibraryChanging:
             self.wake.set()
         except Exception as error:
@@ -2248,6 +2259,7 @@ class _Refresher:
             "skill_refresh vectors=%d embedding_requests=%d ms=%.1f",
             len(generation.names), requests, (time.monotonic() - started) * 1000,
         )
+        _release_freed_memory()
         return "refreshed"
 
     def run(self) -> None:

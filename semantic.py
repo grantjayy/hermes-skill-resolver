@@ -599,7 +599,8 @@ def ask_jev(
 
 # Parsed-vector cache keyed by a digest of the stored JSON text, so a vector is re-parsed only when
 # its stored bytes change (an identity-keyed cache would miss an external rewrite of the same row).
-# Values are packed float64 arrays: the exact doubles `_vectors` returned, at 8 bytes per value.
+# Values are packed float64 arrays, or rows of the served matrix: the exact doubles `_vectors`
+# returned, at 8 bytes per value.
 _PARSED: dict[str, dict[bytes, array]] = {}
 
 
@@ -616,7 +617,7 @@ class _Generation:
     model: str
     names: tuple[str, ...]
     documents: tuple[str, ...]
-    rows: tuple[array, ...]
+    rows: tuple[array, ...]  # the vectors when there is no matrix, else empty
     matrix: object  # numpy float64 matrix when available, else None
     dims: frozenset
     state: tuple
@@ -790,16 +791,21 @@ def _parse_many(path: Path, raws: Sequence[str]) -> list[array | None]:
     return result
 
 
-def _parse_rows(path: Path, rows: Sequence[str]) -> list[array] | None:
-    """Parse stored vectors through the digest caches; None if any stored vector is invalid."""
-    vectors = _parse_many(path, rows)
-    if any(vector is None for vector in vectors):
-        return None
-    live = {hashlib.blake2b(raw.encode("utf-8"), digest_size=16).digest() for raw in rows}
-    cache = _PARSED[str(path)]
-    for digest in [digest for digest in cache if digest not in live]:
-        del cache[digest]  # keep the in-process cache to the rows currently stored
-    return vectors  # type: ignore[return-value]
+def _stored_vectors(connection: sqlite3.Connection, path: Path, rows: Sequence[int]) -> list[array] | None:
+    """Parsed vectors of the stored *rows*, in their order; None if one is gone or invalid. Reads
+    some rows at a time: the JSON text of a whole library is three times the size of its vectors."""
+    vectors: list[array] = []
+    for start in range(0, len(rows), 500):
+        part = rows[start:start + 500]
+        marks = ",".join("?" * len(part))
+        raws = dict(connection.execute(f"SELECT rowid, vector FROM document_embeddings WHERE rowid IN ({marks})", part))
+        if len(raws) != len(part):
+            return None
+        for vector in _parse_many(path, [raws[row] for row in part]):
+            if vector is None:
+                return None
+            vectors.append(vector)
+    return vectors
 
 
 def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | None:
@@ -815,30 +821,37 @@ def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | 
         return None
     try:
         stored = connection.execute(
-            "SELECT name, document, chunk, identity, model, vector FROM document_embeddings"
+            "SELECT rowid, name, document, chunk, identity, model FROM document_embeddings"
         ).fetchall()
+        expected = {key[:3]: key[3] for key in unit_keys}
+        if len(stored) != len(expected):
+            return None
+        for _row, name, document, chunk, identity, row_model in stored:
+            if expected.get((name, document, chunk)) != identity or row_model != model:
+                return None
+        vectors = _stored_vectors(connection, path, [row[0] for row in stored])
     except sqlite3.Error:
         return None
     finally:
         connection.close()
-    expected = {key[:3]: key[3] for key in unit_keys}
-    if len(stored) != len(expected):
-        return None
-    for name, document, chunk, identity, row_model, _raw in stored:
-        if expected.get((name, document, chunk)) != identity or row_model != model:
-            return None
-    vectors = _parse_rows(path, [row[5] for row in stored])
     if vectors is None or _index_state(path) != before:
         return None
-    dims = frozenset(len(vector) for vector in vectors)
+    dims = frozenset(map(len, vectors))
+    served: Sequence = vectors
     matrix = None
-    if _np is not None and len(dims) == 1 and vectors:
-        matrix = _np.frombuffer(b"".join(v.tobytes() for v in vectors), dtype=_np.float64).reshape(
-            len(vectors), next(iter(dims))
-        )
+    if _np is not None and len(dims) == 1:
+        served = matrix = _np.array(vectors, dtype=_np.float64)
+        matrix.setflags(write=False)
+    # The parse cache keeps the served vectors only, as rows of the matrix: a copy of its own would
+    # hold every vector twice in each process.
+    position = {id(vector): index for index, vector in enumerate(vectors)}
+    _PARSED[str(path)] = {
+        digest: served[position[id(vector)]]
+        for digest, vector in list(_PARSED.get(str(path), {}).items()) if id(vector) in position
+    }
     return _Generation(
-        unit_keys, model, tuple(row[0] for row in stored), tuple(row[1] for row in stored),
-        tuple(vectors), matrix, dims, before,
+        unit_keys, model, tuple(row[1] for row in stored), tuple(row[2] for row in stored),
+        () if matrix is not None else tuple(vectors), matrix, dims, before,
     )
 
 
