@@ -1858,6 +1858,19 @@ def test_restart_reads_parsed_vectors_from_the_binary_cache(
     assert parses  # the bad cache entry was ignored and the JSON parsed again
 
 
+def _memory_flags(address: int) -> list[str]:
+    """What the kernel was told about the memory that holds *address* (Linux)."""
+    inside = False
+    for line in Path("/proc/self/smaps").read_text().splitlines():
+        first = line.split(maxsplit=1)[0]
+        if not first.endswith(":"):
+            start, end = (int(part, 16) for part in first.split("-"))
+            inside = start <= address < end
+        elif inside and first == "VmFlags:":
+            return line.split()[1:]
+    raise AssertionError("no mapping holds the address")
+
+
 def test_a_process_holds_each_vector_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every process that answers lookups loads the whole index, so a second copy of the vectors
     costs its size once per process. A new profile fills its index from the shared store, a restart
@@ -1871,7 +1884,8 @@ def test_a_process_holds_each_vector_once(monkeypatch: pytest.MonkeyPatch) -> No
     directory = home / "skills/steady"
     directory.mkdir(parents=True)
     (directory / "SKILL.md").write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
-    _ready(home, monkeypatch)
+    _ready(home, monkeypatch, refresh=_QUIET_REFRESH)
+    assert _refresher(home).startup_done.wait(30)  # its first look imports parts of Hermes
     semantic = _plugin(home).semantic
     size, width, model = 1200, 512, "voyage-4-large"  # more rows than one read takes
 
@@ -1909,6 +1923,22 @@ def test_a_process_holds_each_vector_once(monkeypatch: pytest.MonkeyPatch) -> No
         assert held < 1.5 * size * width * 8
         by_name = dict(zip(generation.names, generation.matrix.tolist()))
         assert [by_name[f"skill-{row}"] for row in range(size)] == expected
+
+    # An array that numpy allocates asks for huge pages at this size, and a kernel that is short of
+    # them searches up to a second at each reload.
+    if Path("/proc/self/smaps").exists():
+        assert "hg" not in _memory_flags(generation.matrix.ctypes.data)
+
+    # After an edit, only the vector of the new text is read. The others are here already.
+    read: list[int] = []
+    parse = semantic._parse_many
+    monkeypatch.setattr(semantic, "_parse_many", lambda shared, raws: (read.append(len(raws)), parse(shared, raws))[1])
+    edited = semantic.SkillCandidate("skill-7", "", (), (semantic.SkillDocument("", "edited", "text 8", 0),))
+    after = semantic.refresh((*candidates[:7], edited, *candidates[8:]), path, config)
+    assert sum(read) == 2  # from the shared store into the index, and back
+    by_name = dict(zip(after.names, after.matrix.tolist()))
+    assert [by_name[f"skill-{row}"] for row in range(size)] == [*expected[:7], expected[8], *expected[8:]]
+    generation = semantic.refresh(candidates, path, config)
 
     # Two loads overlap, and the one that ends last is not the one that stays published.
     keys = generation.unit_keys
