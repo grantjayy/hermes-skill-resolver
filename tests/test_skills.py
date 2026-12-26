@@ -1226,14 +1226,14 @@ def test_a_process_of_the_version_before_works_beside_this_one(monkeypatch: pyte
         )
         directory, query, _embeddings = _library_with_reference(home, monkeypatch)
         worker, semantic = _refresher(home), _plugin(home).semantic
-        parse = semantic._parse_rows
+        parse = semantic._parse_many
 
         def parse_while_the_older_one_commits(*args):
             vectors = parse(*args)
             theirs.execute("UPDATE document_embeddings SET identity = 'after'")
             return vectors
 
-        monkeypatch.setattr(semantic, "_parse_rows", parse_while_the_older_one_commits)
+        monkeypatch.setattr(semantic, "_parse_many", parse_while_the_older_one_commits)
         (directory / "references/deep/notes.md").write_text("Nothing of note.\n")
         assert worker.tick() == "refreshed"
         assert query("cartography")["semantic"] == []
@@ -1843,7 +1843,6 @@ def test_restart_reads_parsed_vectors_from_the_binary_cache(
     monkeypatch.setattr(semantic, "_parse_json_vector", lambda raw: (parses.append(1), real(raw))[1])
 
     def restart() -> None:
-        semantic._PARSED.clear()
         semantic._GENERATIONS.clear()
 
     restart()
@@ -1857,6 +1856,90 @@ def test_restart_reads_parsed_vectors_from_the_binary_cache(
     restart()
     assert [row["name"] for row in query("build")["semantic"]] == ["steady"]
     assert parses  # the bad cache entry was ignored and the JSON parsed again
+
+
+def test_a_process_holds_each_vector_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every process that answers lookups loads the whole index, so a second copy of the vectors
+    costs its size once per process. A new profile fills its index from the shared store, a restart
+    reads the index, and a lookup can load it while the worker does."""
+    import gc
+    import tracemalloc
+    import weakref
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    directory = home / "skills/steady"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
+    _ready(home, monkeypatch)
+    semantic = _plugin(home).semantic
+    size, width, model = 1200, 512, "voyage-4-large"  # more rows than one read takes
+
+    def distinct(row: int) -> list[float]:  # equal vectors would share one entry and hide a copy
+        vector = [0.0] * width
+        vector[row % width], vector[(row + row // width + 1) % width] = 0.6, 0.8
+        return vector
+
+    expected = [distinct(row) for row in range(size)]
+    assert len(set(map(tuple, expected))) == size
+    candidates = tuple(
+        semantic.SkillCandidate(f"skill-{row}", "", (), (semantic.SkillDocument("", f"identity-{row}", f"text {row}", 0),))
+        for row in range(size)
+    )
+    path = home / "copy/cache/skills/semantic_index-v2.sqlite"
+    path.parent.mkdir(parents=True)
+    semantic._shared_put(semantic._shared_path(path), model, {
+        semantic._shared_key(model, f"text {row}"): json.dumps(vector) for row, vector in enumerate(expected)
+    })
+    config = semantic.SemanticConfig(api_key="", model=model)
+
+    def held_by_a_start() -> tuple[int, object]:
+        semantic._GENERATIONS.pop(str(path), None)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            generation = semantic.warm_generation(candidates, path, config)
+            gc.collect()
+            return tracemalloc.get_traced_memory()[0], generation
+        finally:
+            tracemalloc.stop()
+
+    for _start in ("filled from the shared store", "read from the index"):
+        held, generation = held_by_a_start()
+        assert held < 1.5 * size * width * 8
+        by_name = dict(zip(generation.names, generation.matrix.tolist()))
+        assert [by_name[f"skill-{row}"] for row in range(size)] == expected
+
+    # Two loads overlap, and the one that ends last is not the one that stays published.
+    keys = generation.unit_keys
+    first = semantic._load_generation(path, keys, model)
+    second = semantic._load_generation(path, keys, model)
+    semantic._GENERATIONS[str(path)] = first
+    lost = weakref.ref(second.matrix)
+    del second
+    gc.collect()
+    assert lost() is None
+
+
+def test_lookups_start_on_a_hermes_without_the_light_memory_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Older versions know no ``collect=False``. The memory stays with the process there."""
+    from hermes_cli import mem_trim
+    from hermes_constants import get_hermes_home
+
+    calls: list[str] = []
+
+    def older(*, force: bool = False, reason: str = "", cooldown_seconds: float | None = None) -> bool:
+        calls.append(reason)
+        return True
+
+    monkeypatch.setattr(mem_trim, "trim_memory", older)
+    home = get_hermes_home()
+    directory = home / "skills/steady"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
+    _embeddings, query = _ready(home, monkeypatch)
+    assert [row["name"] for row in query("build")["semantic"]] == ["steady"]
+    assert calls == []
 
 
 def test_a_turn_after_a_skill_write_serves_the_published_snapshot(

@@ -597,12 +597,6 @@ def ask_jev(
         return answered(None, type(error).__name__)
 
 
-# Parsed-vector cache keyed by a digest of the stored JSON text, so a vector is re-parsed only when
-# its stored bytes change (an identity-keyed cache would miss an external rewrite of the same row).
-# Values are packed float64 arrays: the exact doubles `_vectors` returned, at 8 bytes per value.
-_PARSED: dict[str, dict[bytes, array]] = {}
-
-
 @dataclass(frozen=True)
 class _Generation:
     """An immutable, fully validated snapshot of the index for one candidate unit set.
@@ -616,10 +610,13 @@ class _Generation:
     model: str
     names: tuple[str, ...]
     documents: tuple[str, ...]
-    rows: tuple[array, ...]
+    rows: tuple[array, ...]  # the vectors when there is no matrix, else empty
     matrix: object  # numpy float64 matrix when available, else None
     dims: frozenset
     state: tuple
+    # Of each row's stored JSON text. A reload takes the vectors whose text did not change from the
+    # published generation; a cache beside it would keep a second copy of them in every process.
+    digests: tuple[bytes, ...]
 
 
 _GENERATIONS: dict[str, _Generation] = {}
@@ -768,38 +765,56 @@ def _parsed_cache_put(shared: Path, items: Mapping[bytes, array]) -> None:
         pass
 
 
-def _parse_many(path: Path, raws: Sequence[str]) -> list[array | None]:
-    """Parsed vectors for stored JSON texts (None for an invalid one), through the in-process
-    cache, then the persistent binary cache, then a full JSON parse."""
-    cache = _PARSED.setdefault(str(path), {})
-    digests = [hashlib.blake2b(raw.encode("utf-8"), digest_size=16).digest() for raw in raws]
-    missing = [digest for digest in dict.fromkeys(digests) if digest not in cache]
-    shared = _shared_path(path)
-    if missing:
-        cache.update(_parsed_cache_get(shared, missing))
+def _digest(raw: str) -> bytes:
+    return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).digest()
+
+
+def _parse_many(
+    shared: Path, raws: Sequence[str], digests: Sequence[bytes], known: Mapping[bytes, Sequence[float]],
+) -> list[Sequence[float] | None]:
+    """Parsed vectors for stored JSON texts (None for an invalid one), from *known*, then the
+    persistent binary cache in the *shared* store, then a full JSON parse."""
+    found: dict[bytes, Sequence[float]] = {digest: known[digest] for digest in digests if digest in known}
+    found.update(_parsed_cache_get(shared, [digest for digest in dict.fromkeys(digests) if digest not in found]))
     fresh: dict[bytes, array] = {}
-    result: list[array | None] = []
+    result: list[Sequence[float] | None] = []
     for raw, digest in zip(raws, digests):
-        vector = cache.get(digest)
+        vector = found.get(digest)
         if vector is None:
             vector = _parse_json_vector(raw)
             if vector is not None:
-                cache[digest] = fresh[digest] = vector
+                found[digest] = fresh[digest] = vector
         result.append(vector)
     _parsed_cache_put(shared, fresh)
     return result
 
 
-def _parse_rows(path: Path, rows: Sequence[str]) -> list[array] | None:
-    """Parse stored vectors through the digest caches; None if any stored vector is invalid."""
-    vectors = _parse_many(path, rows)
-    if any(vector is None for vector in vectors):
-        return None
-    live = {hashlib.blake2b(raw.encode("utf-8"), digest_size=16).digest() for raw in rows}
-    cache = _PARSED[str(path)]
-    for digest in [digest for digest in cache if digest not in live]:
-        del cache[digest]  # keep the in-process cache to the rows currently stored
-    return vectors  # type: ignore[return-value]
+def _stored_vectors(
+    connection: sqlite3.Connection, path: Path, rows: Sequence[int],
+) -> tuple[list[Sequence[float]], list[bytes]] | None:
+    """Parsed vectors of the stored *rows* and the digests of their texts, in order; None if one is
+    gone or invalid. Reads some rows at a time: the JSON text of a whole library is three times the
+    size of its vectors."""
+    current = _GENERATIONS.get(str(path))
+    known: dict[bytes, Sequence[float]] = {}
+    if current is not None:
+        known = dict(zip(current.digests, current.rows if current.matrix is None else current.matrix))
+    vectors: list[Sequence[float]] = []
+    digests: list[bytes] = []
+    for start in range(0, len(rows), 500):
+        part = rows[start:start + 500]
+        marks = ",".join("?" * len(part))
+        raws = dict(connection.execute(f"SELECT rowid, vector FROM document_embeddings WHERE rowid IN ({marks})", part))
+        if len(raws) != len(part):
+            return None
+        texts = [raws[row] for row in part]
+        keys = [_digest(raw) for raw in texts]
+        for vector in _parse_many(_shared_path(path), texts, keys, known):
+            if vector is None:
+                return None
+            vectors.append(vector)
+        digests += keys
+    return vectors, digests
 
 
 def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | None:
@@ -815,30 +830,30 @@ def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | 
         return None
     try:
         stored = connection.execute(
-            "SELECT name, document, chunk, identity, model, vector FROM document_embeddings"
+            "SELECT rowid, name, document, chunk, identity, model FROM document_embeddings"
         ).fetchall()
+        expected = {key[:3]: key[3] for key in unit_keys}
+        if len(stored) != len(expected):
+            return None
+        for _row, name, document, chunk, identity, row_model in stored:
+            if expected.get((name, document, chunk)) != identity or row_model != model:
+                return None
+        loaded = _stored_vectors(connection, path, [row[0] for row in stored])
     except sqlite3.Error:
         return None
     finally:
         connection.close()
-    expected = {key[:3]: key[3] for key in unit_keys}
-    if len(stored) != len(expected):
+    if loaded is None or _index_state(path) != before:
         return None
-    for name, document, chunk, identity, row_model, _raw in stored:
-        if expected.get((name, document, chunk)) != identity or row_model != model:
-            return None
-    vectors = _parse_rows(path, [row[5] for row in stored])
-    if vectors is None or _index_state(path) != before:
-        return None
-    dims = frozenset(len(vector) for vector in vectors)
+    vectors, digests = loaded
+    dims = frozenset(map(len, vectors))
     matrix = None
-    if _np is not None and len(dims) == 1 and vectors:
-        matrix = _np.frombuffer(b"".join(v.tobytes() for v in vectors), dtype=_np.float64).reshape(
-            len(vectors), next(iter(dims))
-        )
+    if _np is not None and len(dims) == 1:
+        matrix = _np.array(vectors, dtype=_np.float64)
+        matrix.setflags(write=False)
     return _Generation(
-        unit_keys, model, tuple(row[0] for row in stored), tuple(row[1] for row in stored),
-        tuple(vectors), matrix, dims, before,
+        unit_keys, model, tuple(row[1] for row in stored), tuple(row[2] for row in stored),
+        () if matrix is not None else tuple(vectors), matrix, dims, before, tuple(digests),
     )
 
 
@@ -1015,9 +1030,8 @@ def _shared_get(path: Path, keys: Sequence[str]) -> dict[str, str]:
         if "no such table" in str(exc):
             return {}  # nothing is stored yet: a process of the version before is creating the store
         raise SemanticUnavailable("Shared vector store is unreadable") from exc
-    # Validate through the parse caches (a cache key of its own, next to the store).
     items = list(found.items())
-    parsed = _parse_many(path.with_suffix(".validated"), [raw for _key, raw in items])
+    parsed = _parse_many(path, [raw for _key, raw in items], [_digest(raw) for _key, raw in items], {})
     return {key: raw for (key, raw), vector in zip(items, parsed) if vector is not None}
 
 
