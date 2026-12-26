@@ -614,10 +614,9 @@ class _Generation:
     matrix: object  # numpy float64 matrix when available, else None
     dims: frozenset
     state: tuple
-    # (skill, document, chunk, identity) of each row. A reload takes the vectors whose text did not
-    # change from the published generation; a cache beside it would keep a second copy of them in
-    # every process.
-    keys: tuple[tuple, ...]
+    # hash() of each row's stored JSON text. A reload takes the vectors whose text did not change from
+    # the published generation; a cache beside it would keep a second copy of them in every process.
+    texts: tuple[int, ...]
 
 
 _GENERATIONS: dict[str, _Generation] = {}
@@ -789,28 +788,35 @@ def _parse_many(shared: Path, raws: Sequence[str]) -> list[array | None]:
 
 
 def _stored_vectors(
-    connection: sqlite3.Connection, path: Path, model: str, stored: Mapping[int, tuple],
-) -> list[Sequence[float]] | None:
-    """The vectors of the *stored* rows, given as rowid -> key, in order; None if one is gone or
-    invalid. The key names the exact text, so a row that the published generation has too keeps the
-    vector from there: the JSON text of a whole library is three times the size of its vectors."""
+    connection: sqlite3.Connection, path: Path, rows: Sequence[int],
+) -> tuple[list[Sequence[float]], list[int]] | None:
+    """Parsed vectors of the stored *rows* and the hashes of their texts, in order; None if one is
+    gone or invalid. A text that the published generation has too is not parsed again. Reads some
+    rows at a time: the JSON text of a whole library is three times the size of its vectors."""
     current = _GENERATIONS.get(str(path))
-    known: dict[tuple, Sequence[float]] = {}
-    if current is not None and current.model == model:
-        known = dict(zip(current.keys, current.rows if current.matrix is None else current.matrix))
-    vectors: dict[int, Sequence[float]] = {row: known[key] for row, key in stored.items() if key in known}
-    missing = [row for row in stored if row not in vectors]
-    for start in range(0, len(missing), 500):
-        part = missing[start:start + 500]
+    known: dict[int, Sequence[float] | None] = {}
+    if current is not None:
+        known.update(zip(current.texts, current.rows if current.matrix is None else current.matrix))
+    vectors: list[Sequence[float]] = []
+    texts: list[int] = []
+    for start in range(0, len(rows), 500):
+        part = rows[start:start + 500]
         marks = ",".join("?" * len(part))
         raws = dict(connection.execute(f"SELECT rowid, vector FROM document_embeddings WHERE rowid IN ({marks})", part))
         if len(raws) != len(part):
             return None
-        for row, vector in zip(raws, _parse_many(_shared_path(path), list(raws.values()))):
+        # Not a digest from hashlib: that gives the interpreter lock away at each text, and in a busy
+        # process waits seconds to get it back.
+        hashes = [hash(raws[row]) for row in part]
+        fresh = {text: raws[row] for text, row in zip(hashes, part) if text not in known}
+        known.update(zip(fresh, _parse_many(_shared_path(path), list(fresh.values()))))
+        for text in hashes:
+            vector = known[text]
             if vector is None:
                 return None
-            vectors[row] = vector
-    return [vectors[row] for row in stored]
+            vectors.append(vector)
+        texts += hashes
+    return vectors, texts
 
 
 def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | None:
@@ -825,19 +831,23 @@ def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | 
     except sqlite3.Error:
         return None
     try:
-        rows = connection.execute(
+        stored = connection.execute(
             "SELECT rowid, name, document, chunk, identity, model FROM document_embeddings"
         ).fetchall()
-        stored = {row[0]: row[1:5] for row in rows}
-        if set(stored.values()) != set(unit_keys) or any(row[5] != model for row in rows):
+        expected = {key[:3]: key[3] for key in unit_keys}
+        if len(stored) != len(expected):
             return None
-        vectors = _stored_vectors(connection, path, model, stored)
+        for _row, name, document, chunk, identity, row_model in stored:
+            if expected.get((name, document, chunk)) != identity or row_model != model:
+                return None
+        loaded = _stored_vectors(connection, path, [row[0] for row in stored])
     except sqlite3.Error:
         return None
     finally:
         connection.close()
-    if vectors is None or _index_state(path) != before:
+    if loaded is None or _index_state(path) != before:
         return None
+    vectors, texts = loaded
     dims = frozenset(map(len, vectors))
     matrix = None
     if _np is not None and len(dims) == 1:
@@ -846,8 +856,8 @@ def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | 
         # after each row, and in a busy process waits thousands of times to get it back.
         matrix = _np.frombuffer(b"".join(vectors), dtype=_np.float64).reshape(len(vectors), -1)
     return _Generation(
-        unit_keys, model, tuple(row[1] for row in rows), tuple(row[2] for row in rows),
-        () if matrix is not None else tuple(vectors), matrix, dims, before, tuple(stored.values()),
+        unit_keys, model, tuple(row[1] for row in stored), tuple(row[2] for row in stored),
+        () if matrix is not None else tuple(vectors), matrix, dims, before, tuple(texts),
     )
 
 
@@ -1079,6 +1089,11 @@ class _Obsolete(RuntimeError):
     """The planned index change no longer matches the stored index; plan again."""
 
 
+# Whether the files still say what is about to be stored. Every writer is asked inside its publishing
+# transaction: about the given skills, or about the whole library when it is None.
+_StillCurrent = Callable[[Collection[str] | None], bool]
+
+
 class _Deferred(RuntimeError):
     """More new chunks would need the provider than the caller allows (the startup warm-up allows
     none; the worker's first refresh pays for them)."""
@@ -1111,7 +1126,7 @@ def _current_rows(connection: sqlite3.Connection) -> dict[tuple, tuple]:
 def _sync_index(
     connection: sqlite3.Connection, units: Sequence[_IndexUnit], limits: ModelLimits,
     config: SemanticConfig, on_embedding_request: Callable[[], None] | None,
-    still_current: Callable[[Collection[str] | None], bool] | None = None, max_new: int | None = None,
+    still_current: _StillCurrent, max_new: int | None = None,
 ) -> bool:
     """Bring the profile index to exactly *units*. Returns True when it wrote anything.
 
@@ -1175,7 +1190,7 @@ def _sync_index(
         edited = {name for name, *_ in stale} | {unit.name for unit in changed}
         kept = {name for name, *_ in current} & {unit.name for unit in units}
         # New text only concerns its own skill. Which skills there are takes the whole library to say.
-        if still_current is not None and not still_current(edited if edited <= kept else None):
+        if not still_current(edited if edited <= kept else None):
             raise _Obsolete("the skills to store changed again")
         rows = []
         for unit in changed:
@@ -1233,7 +1248,7 @@ def seed_shared(path: Path, units: Sequence[_IndexUnit], model: str) -> int:
 
 
 def warm_generation(
-    candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig,
+    candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig, *, still_current: _StillCurrent,
 ) -> _Generation | None:
     """Startup preparation: compile units, share this profile's already-paid vectors, then fill
     the index only from vectors already in the shared store (never a provider call; the worker's
@@ -1247,7 +1262,7 @@ def warm_generation(
     generation = _load_generation(path, keys, config.model) if path.is_file() else None
     if generation is None:
         try:
-            refresh(candidates, path, config, max_new=0)
+            refresh(candidates, path, config, still_current=still_current, max_new=0)
         except (_Deferred, _Obsolete, SemanticUnavailable, sqlite3.Error):
             pass
         generation = _load_generation(path, keys, config.model) if path.is_file() else None
@@ -1276,7 +1291,7 @@ def current_generation(
 
 def refresh(
     candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig, *,
-    still_current: Callable[[Collection[str] | None], bool] | None = None, max_new: int | None = None,
+    still_current: _StillCurrent, max_new: int | None = None,
     on_embedding_request: Callable[[], None] | None = None,
 ) -> _Generation:
     """Bring the index for *candidates* up to date without answering a query, then publish and
@@ -1310,7 +1325,7 @@ def refresh(
 
 
 def recommendations(
-    query: str, candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig,
+    query: str, candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig, *, still_current: _StillCurrent,
 ) -> Scores:
     """Skill- and document-level scores from a per-chunk index, validated against *candidates* at
     query time: instruction bodies and reference files are embedded separately, an oversized
@@ -1340,7 +1355,7 @@ def recommendations(
             # Bring the index up to date: provider work runs with no SQLite transaction open, and
             # publication is one short transaction that re-plans against the stored rows.
             try:
-                refresh(candidates, path, config)
+                refresh(candidates, path, config, still_current=still_current)
             except _Obsolete:
                 continue
             generation = _GENERATIONS.get(key)

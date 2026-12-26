@@ -341,6 +341,52 @@ class DiscoveryRaceTests(unittest.TestCase):
         self.assertEqual(recommended(self.profile.turn("look at the pooler")), ["support"])
         self.assertEqual(recommended(self.profile.turn("look at the deploy")), ["weather"])
 
+    def test_a_start_or_a_query_leaves_newer_text_of_another_process_alone(self) -> None:
+        # That process stores it right before or right after this one stores what it knows.
+        self.profile.configure({**EMBEDDING_ONLY, "refresh": {"enabled": False}})  # so a query discovers and stores
+        self.assertIn(self.tick(), {"ready", "refreshed"})
+        semantic = sys.modules[f"{self.module.__name__}.semantic"]
+        weather, notes = self.references.parent.with_name("weather") / "SKILL.md", self.references / "notes.md"
+        index = next((self.profile.home / "cache" / "skills").glob("semantic_index-v*.sqlite"))
+        sync, texts = semantic._sync_index, [notes.read_text(), "Pooler notes.\n"]
+        notes.write_text(texts[1])
+        self.assertEqual(self.tick(), "refreshed")  # a start can store either text without the provider now
+
+        def newer_text() -> None:
+            weather.write_text(weather.read_text() + "Deploy.\n")
+            with closing(sqlite3.connect(index)) as connection, connection:
+                connection.execute("UPDATE document_embeddings SET identity = 'newer' WHERE name = 'weather'")
+
+        def start() -> None:
+            with self.profile.active():
+                self.profile.worker().warm()
+
+        def query() -> None:
+            self.assertEqual(self.profile.skill_query("look at the pooler")["semantic_status"], "stale")
+
+        for writer in (start, query):
+            for early in (True, False):
+                others = [newer_text]
+
+                def store(*args: object, **kwargs: object) -> object:
+                    if early and others:
+                        others.pop()()
+                    result = sync(*args, **kwargs)
+                    if others:
+                        others.pop()()
+                    return result
+
+                with self.subTest(writer=writer.__name__, early=early):
+                    texts.reverse()
+                    notes.write_text(texts[1])
+                    semantic._GENERATIONS.clear()
+                    with mock.patch.object(semantic, "_sync_index", store):
+                        writer()
+                    with closing(sqlite3.connect(index)) as connection:
+                        stored = connection.execute("SELECT identity FROM document_embeddings WHERE name = 'weather'").fetchall()
+                    self.assertEqual(stored, [("newer",)])
+                    self.assertEqual(self.tick(), "refreshed")
+
     def test_a_skill_that_another_process_dropped_is_not_stored_again(self) -> None:
         # The other one has looked since, and found a second skill of the same name.
         self.rank_by_embedding()

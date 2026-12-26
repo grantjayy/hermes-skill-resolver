@@ -259,6 +259,8 @@ class Worker(Protocol):
     startup_done: threading.Event
     stop: threading.Event
 
+    def warm(self) -> None: ...
+
     def tick(self) -> str: ...
 
 

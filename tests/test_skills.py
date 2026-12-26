@@ -1912,7 +1912,7 @@ def test_a_process_holds_each_vector_once(monkeypatch: pytest.MonkeyPatch) -> No
         gc.collect()
         tracemalloc.start()
         try:
-            generation = semantic.warm_generation(candidates, path, config)
+            generation = semantic.warm_generation(candidates, path, config, still_current=lambda names: True)
             gc.collect()
             return tracemalloc.get_traced_memory()[0], generation
         finally:
@@ -1929,16 +1929,20 @@ def test_a_process_holds_each_vector_once(monkeypatch: pytest.MonkeyPatch) -> No
     if Path("/proc/self/smaps").exists():
         assert "hg" not in _memory_flags(generation.matrix.ctypes.data)
 
-    # After an edit, only the vector of the new text is read. The others are here already.
-    read: list[int] = []
+    # After an edit, only the vector of the new text is parsed. The others are here already.
+    parsed: list[int] = []
     parse = semantic._parse_many
-    monkeypatch.setattr(semantic, "_parse_many", lambda shared, raws: (read.append(len(raws)), parse(shared, raws))[1])
-    edited = semantic.SkillCandidate("skill-7", "", (), (semantic.SkillDocument("", "edited", "text 8", 0),))
-    after = semantic.refresh((*candidates[:7], edited, *candidates[8:]), path, config)
-    assert sum(read) == 2  # from the shared store into the index, and back
+    monkeypatch.setattr(semantic, "_parse_many", lambda shared, raws: (parsed.append(len(raws)), parse(shared, raws))[1])
+    edited = semantic.SkillCandidate("skill-7", "", (), (semantic.SkillDocument("", "edited", "another text", 0),))
+    semantic._shared_put(semantic._shared_path(path), model, {
+        semantic._shared_key(model, "another text"): json.dumps([0.6, *[0.0] * (width - 2), -0.8])
+    })
+    after = semantic.refresh((*candidates[:7], edited, *candidates[8:]), path, config, still_current=lambda names: True)
+    assert sum(parsed) == 2  # from the shared store into the index, and back
     by_name = dict(zip(after.names, after.matrix.tolist()))
-    assert [by_name[f"skill-{row}"] for row in range(size)] == [*expected[:7], expected[8], *expected[8:]]
-    generation = semantic.refresh(candidates, path, config)
+    assert by_name["skill-7"] == [0.6, *[0.0] * (width - 2), -0.8]
+    assert [by_name[f"skill-{row}"] for row in range(size) if row != 7] == expected[:7] + expected[8:]
+    generation = semantic.refresh(candidates, path, config, still_current=lambda names: True)
 
     # Two loads overlap, and the one that ends last is not the one that stays published.
     keys = generation.unit_keys

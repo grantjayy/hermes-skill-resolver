@@ -2086,7 +2086,12 @@ def register(ctx: PluginContext) -> None:
         index = _index_path(get_hermes_home(), _library_state()[0][1])
 
         def retrieve_inline(queries: Sequence[str], client: httpx.Client) -> list[Scores]:
-            return [recommendations(text, candidates, index, _unfiltered(key, model)) for text in queries]
+            return [
+                recommendations(
+                    text, candidates, index, _unfiltered(key, model),
+                    still_current=lambda names: _candidates_current(candidates, names),
+                ) for text in queries
+            ]
 
         reply = answer(query, _snapshot(candidates, None), retrieve_inline if key else None, key, "fresh")
         try:
@@ -2237,7 +2242,10 @@ class _Refresher:
         started = time.monotonic()
         try:
             candidates = _candidates()
-            generation = warm_generation(candidates, self.path, SemanticConfig(api_key="", model=self.model()))
+            generation = warm_generation(
+                candidates, self.path, SemanticConfig(api_key="", model=self.model()),
+                still_current=lambda names: not self.stop.is_set() and _candidates_current(candidates, names),
+            )
             if generation is not None:
                 self.publish(candidates, generation)
             elif not _profile_voyage_key(self.home):
