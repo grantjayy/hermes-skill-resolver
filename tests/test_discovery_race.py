@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import sqlite3
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, closing
 from pathlib import Path
 from unittest import mock
 
@@ -114,10 +116,47 @@ class DiscoveryRaceTests(unittest.TestCase):
             status = self.tick()
         self.assertEqual(status, "refreshed")
 
+    def test_a_lock_file_that_appears_during_every_scan_does_not_discard_it(self) -> None:
+        # skill_manage keeps one for each skill in a folder that native discovery never searches.
+        locks = self.profile.home / "skills" / ".locks" / "targets"
+        locks.mkdir(parents=True)
+        self.edit_library()
+        with self.native_each(lambda: tempfile.mkstemp(dir=locks), lambda: tempfile.mkstemp(dir=locks.parent)), \
+                self.assertLogs(self.logger, logging.INFO) as logs:
+            self.assertEqual(self.tick(), "refreshed")
+        self.assertEqual([line for line in logs.output if "scan_discarded" in line], [])
+
+    def test_a_scan_shortens_the_switch_interval_only_for_itself(self) -> None:
+        # Hermes shortens it as well, for its MCP discovery, and puts back what it found. Here that
+        # begins before a scan and ends during it, then begins during one and ends after it.
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        skill, scans = self.references.parent / "SKILL.md", iter(range(9))
+        usual, short = 0.02, 0.0005  # longer than any scan before has found
+        during: list[float] = []
+
+        def after_a_scan(begin: Callable[[], object]) -> float:
+            skill.write_text(skill.read_text().replace("---\n", f"---\nscan-{next(scans)}: yes\n", 1))
+            with self.native_each(begin, lambda: during.append(sys.getswitchinterval())):
+                self.assertIn(self.tick(), {"ready", "refreshed"})
+            return sys.getswitchinterval()
+
+        sys.setswitchinterval(short)
+        self.assertEqual(after_a_scan(lambda: sys.setswitchinterval(usual)), usual)
+        during.clear()
+        self.assertEqual(after_a_scan(lambda: None), usual)
+        self.assertEqual(during, [short])
+        sys.setswitchinterval(short)
+        self.assertEqual(after_a_scan(lambda: None), usual)
+
+        (self.references / "gone.md").symlink_to(self.references / "missing.md")
+        with self.native_each(lambda: None, lambda: None):
+            self.assertEqual(self.tick(), "discovery_failed")
+        self.assertEqual(sys.getswitchinterval(), usual)
+
     def test_folder_that_appears_and_vanishes_inside_a_skill_still_discards_the_scan(self) -> None:
-        # Below the root the check stays strict: the scan may have listed the short-lived entry,
+        # Outside references the check stays strict: the scan may have listed the short-lived entry,
         # and the final listing cannot show that it did.
-        transient = self.references / "transient"
+        transient = self.references.parent / "transient"
         self.edit_library()
         with self.native_each(transient.mkdir, transient.rmdir), \
                 self.assertLogs(self.logger, logging.INFO) as logs:
@@ -125,7 +164,42 @@ class DiscoveryRaceTests(unittest.TestCase):
         self.assertEqual(status, "changing")
         discarded = [line for line in logs.output if "skill_discovery scan_discarded" in line]
         self.assertEqual(len(discarded), 2)
-        self.assertIn(f"changed={self.references}", discarded[0])
+        self.assertIn(f"changed={transient.parent}", discarded[0])
+
+    def test_references_that_change_during_a_scan_are_read_again(self) -> None:
+        # On a busy library that happens during nearly every scan. Some of the text that the scan
+        # has seen may be gone since, and the folder looks the same as before.
+        self.rank_by_embedding()
+        skill, notes = self.references.parent / "SKILL.md", self.references / "notes.md"
+        transient = self.references / "transient.md"
+        changes: dict[str, tuple[Callable[[], object], Callable[[], object], list[str]]] = {
+            "there for a moment": (lambda: transient.write_text("Deploy notes.\n"), transient.unlink, []),
+            "edited": (lambda: notes.write_text("Deploy notes.\n"), lambda: notes.write_text("Pooler notes.\n"), ["support"]),
+        }
+        for name, (begin, finish, pooler) in changes.items():
+            with self.subTest(name), self.native_each(begin, finish), \
+                    self.assertLogs(self.logger, logging.INFO) as logs:
+                skill.write_text(skill.read_text().replace("---\n", f"---\nround: {name}\n", 1))
+                self.assertIn(self.tick(), {"ready", "refreshed"})
+                self.assertEqual([line for line in logs.output if "scan_discarded" in line], [])
+                self.assertEqual(recommended(self.profile.turn("look at the deploy")), [])
+                self.assertEqual(recommended(self.profile.turn("look at the pooler")), pooler)
+
+    def test_frontmatter_that_is_edited_during_a_scan_is_not_served_half(self) -> None:
+        # Native discovery reads the file more than once, so one scan can hold parts of both.
+        self.rank_by_embedding()
+        skill, notes = self.references.parent / "SKILL.md", self.references / "notes.md"
+
+        def edit() -> None:
+            skill.write_text(skill.read_text().replace("Revised support", "Second revision of support"))
+            notes.write_text("Pooler notes.\n")
+
+        self.edit_library()
+        with self.native_with(lambda: None, edit):
+            self.assertEqual(self.tick(), "refreshed")
+        context = self.profile.turn("look at the pooler")
+        self.assertEqual(recommended(context), ["support"])
+        self.assertIn("Second revision of support", context)
 
     def rank_by_embedding(self) -> None:
         """What the index holds decides alone. The scan that a changed config asks for is done."""
@@ -158,6 +232,186 @@ class DiscoveryRaceTests(unittest.TestCase):
                     self.assertIn(self.tick(), {"ready", "refreshed"})
                     for topic, shown in expected.items():
                         self.assertEqual(recommended(self.profile.turn(f"look at the {topic}")), shown, topic)
+
+    def test_an_edit_in_a_linked_library_needs_no_native_scan(self) -> None:
+        # Hermes writes its bookkeeping beside the skills on every edit, and a library that several
+        # profiles share is reached through a link.
+        library, shared = self.profile.home / "skills", Path(self.directory.name) / "shared"
+        library.rename(shared)
+        library.symlink_to(shared, target_is_directory=True)
+        self.rank_by_embedding()
+        with mock.patch.object(self.module, "skills_list", side_effect=AssertionError("scanned again")):
+            (self.references / "notes.md").write_text("Pooler notes.\n")
+            (library / ".usage.json").write_text("{}")
+            self.assertIn(self.tick(), {"ready", "refreshed"})
+            self.assertEqual(recommended(self.profile.turn("look at the pooler")), ["support"])
+
+    def test_an_edit_to_the_skill_being_read_needs_no_native_scan(self) -> None:
+        # A scan takes longer than an update, so the writer who spoils the one spoils the other.
+        import tools.skills_tool as native
+
+        self.rank_by_embedding()
+        read = native._skill_reference_documents
+
+        def writer(edits: int) -> Callable[..., object]:
+            left = iter(range(edits))
+
+            def edited_after(*args: object, **kwargs: object) -> object:
+                found = read(*args, **kwargs)
+                if (number := next(left, None)) is not None:
+                    (self.references / "notes.md").write_text(f"Deploy notes {number}.\n")
+                return found
+
+            return edited_after
+
+        for name, edits, status, shown in (
+            ("a steady writer", 9, "changing", []), ("one more edit", 1, "refreshed", ["support"]),
+        ):
+            with self.subTest(name), \
+                    mock.patch.object(native, "_skill_reference_documents", writer(edits)), \
+                    mock.patch.object(self.module, "skills_list", side_effect=AssertionError("scanned again")):
+                (self.references / "notes.md").write_text(f"Pooler notes before {name}.\n")
+                self.assertEqual(self.tick(), status)
+                self.assertEqual(recommended(self.profile.turn("look at the pooler")), [])
+                self.assertEqual(recommended(self.profile.turn("look at the deploy")), shown)
+
+    def test_an_edit_elsewhere_does_not_hold_up_new_text(self) -> None:
+        # On a busy library some skill is always being edited, and a refresh takes a while.
+        self.rank_by_embedding()
+        weather = self.references.parent.with_name("weather") / "SKILL.md"
+        semantic = sys.modules[f"{self.module.__name__}.semantic"]
+
+        def edited_before(function: Callable[..., object]) -> Callable[..., object]:
+            def edit(*args: object, **kwargs: object) -> object:
+                weather.write_text(weather.read_text() + "More weather.\n")
+                return function(*args, **kwargs)
+
+            return edit
+
+        steps = {name: getattr(owner, name) for owner, name in (
+            (self.module, "_reread"), (semantic, "embed"), (semantic, "_load_generation"),
+        )}
+        with mock.patch.object(self.module, "skills_list", side_effect=AssertionError("scanned again")):
+            for name, function in steps.items():
+                owner = self.module if name == "_reread" else semantic
+                with self.subTest(name), mock.patch.object(owner, name, edited_before(function)):
+                    (self.references / "notes.md").write_text(f"Pooler notes before {name}.\n")
+                    self.assertEqual(self.tick(), "refreshed")
+                    self.assertEqual(recommended(self.profile.turn("look at the pooler")), ["support"])
+                    (self.references / "notes.md").write_text("Notes.\n")
+                self.assertEqual(self.tick(), "refreshed")
+                self.assertEqual(recommended(self.profile.turn("look at the pooler")), [])
+
+    def test_text_that_is_edited_again_before_it_is_stored_is_not_stored(self) -> None:
+        # Processes share one index: the older text could undo what another one stored since.
+        self.rank_by_embedding()
+        semantic = sys.modules[f"{self.module.__name__}.semantic"]
+        embed = semantic.embed
+
+        def edited_meanwhile(*args: object, **kwargs: object) -> object:
+            (self.references / "notes.md").write_text("Deploy notes.\n")
+            return embed(*args, **kwargs)
+
+        (self.references / "notes.md").write_text("Pooler notes.\n")
+        with mock.patch.object(semantic, "embed", edited_meanwhile):
+            self.assertEqual(self.tick(), "obsolete")
+        self.assertEqual(recommended(self.profile.turn("look at the pooler")), [])
+        self.assertEqual(self.tick(), "refreshed")
+        self.assertEqual(recommended(self.profile.turn("look at the deploy")), ["support"])
+
+    def test_newer_text_of_another_process_is_no_failure(self) -> None:
+        # It is stored after this process stored its own text and before it read the index back. A
+        # failure would mean a pause of half a minute and more, and no suggestions after a start.
+        self.rank_by_embedding()
+        semantic = sys.modules[f"{self.module.__name__}.semantic"]
+        weather = self.references.parent.with_name("weather") / "SKILL.md"
+        index = next((self.profile.home / "cache" / "skills").glob("semantic_index-v*.sqlite"))
+        load = semantic._load_generation
+
+        def stored_meanwhile(*args: object, **kwargs: object) -> object:
+            weather.write_text(weather.read_text() + "Deploy.\n")
+            with closing(sqlite3.connect(index)) as connection, connection:
+                connection.execute("UPDATE document_embeddings SET identity = 'newer' WHERE name = 'weather'")
+            return load(*args, **kwargs)
+
+        (self.references / "notes.md").write_text("Pooler notes.\n")
+        with mock.patch.object(semantic, "_load_generation", stored_meanwhile):
+            self.assertEqual(self.tick(), "obsolete")
+        self.assertEqual(self.tick(), "refreshed")
+        self.assertEqual(recommended(self.profile.turn("look at the pooler")), ["support"])
+        self.assertEqual(recommended(self.profile.turn("look at the deploy")), ["weather"])
+
+    def test_a_start_or_a_query_leaves_newer_text_of_another_process_alone(self) -> None:
+        # That process stores it right before or right after this one stores what it knows.
+        self.profile.configure({**EMBEDDING_ONLY, "refresh": {"enabled": False}})  # so a query discovers and stores
+        self.assertIn(self.tick(), {"ready", "refreshed"})
+        semantic = sys.modules[f"{self.module.__name__}.semantic"]
+        weather, notes = self.references.parent.with_name("weather") / "SKILL.md", self.references / "notes.md"
+        index = next((self.profile.home / "cache" / "skills").glob("semantic_index-v*.sqlite"))
+        sync, texts = semantic._sync_index, [notes.read_text(), "Pooler notes.\n"]
+        notes.write_text(texts[1])
+        self.assertEqual(self.tick(), "refreshed")  # a start can store either text without the provider now
+
+        def newer_text() -> None:
+            weather.write_text(weather.read_text() + "Deploy.\n")
+            with closing(sqlite3.connect(index)) as connection, connection:
+                connection.execute("UPDATE document_embeddings SET identity = 'newer' WHERE name = 'weather'")
+
+        def start() -> None:
+            with self.profile.active():
+                self.profile.worker().warm()
+
+        def query() -> None:
+            self.assertEqual(self.profile.skill_query("look at the pooler")["semantic_status"], "stale")
+
+        for writer in (start, query):
+            for early in (True, False):
+                others = [newer_text]
+
+                def store(*args: object, **kwargs: object) -> object:
+                    if early and others:
+                        others.pop()()
+                    result = sync(*args, **kwargs)
+                    if others:
+                        others.pop()()
+                    return result
+
+                with self.subTest(writer=writer.__name__, early=early):
+                    texts.reverse()
+                    notes.write_text(texts[1])
+                    semantic._GENERATIONS.clear()
+                    with mock.patch.object(semantic, "_sync_index", store):
+                        writer()
+                    with closing(sqlite3.connect(index)) as connection:
+                        stored = connection.execute("SELECT identity FROM document_embeddings WHERE name = 'weather'").fetchall()
+                    self.assertEqual(stored, [("newer",)])
+                    self.assertEqual(self.tick(), "refreshed")
+
+    def test_a_skill_that_another_process_dropped_is_not_stored_again(self) -> None:
+        # The other one has looked since, and found a second skill of the same name.
+        self.rank_by_embedding()
+        skills, refresh = self.references.parent.parent, self.module.refresh
+        index = next((self.profile.home / "cache" / "skills").glob("semantic_index-v*.sqlite"))
+
+        def stored() -> set[str]:
+            with closing(sqlite3.connect(index)) as connection:
+                return {name for (name,) in connection.execute("SELECT DISTINCT name FROM document_embeddings")}
+
+        def dropped_meanwhile(*args: object, **kwargs: object) -> object:
+            rival = skills / "other" / "weather" / "SKILL.md"
+            rival.parent.mkdir(parents=True)
+            rival.write_text("---\nname: weather\ndescription: Other weather.\n---\nOther.\n")
+            with closing(sqlite3.connect(index)) as connection, connection:
+                connection.execute("DELETE FROM document_embeddings WHERE name = 'weather'")
+            return refresh(*args, **kwargs)
+
+        (self.references / "notes.md").write_text("Pooler notes.\n")
+        with mock.patch.object(self.module, "refresh", dropped_meanwhile):
+            self.assertEqual(self.tick(), "obsolete")
+        self.assertEqual(stored(), {"support"})
+        self.assertEqual(self.tick(), "refreshed")
+        self.assertEqual(stored(), {"support"})
+        self.assertEqual(recommended(self.profile.turn("look at the pooler")), ["support"])
 
     def test_a_folder_below_references_stays_text_of_its_skill_whatever_it_holds(self) -> None:
         self.rank_by_embedding()

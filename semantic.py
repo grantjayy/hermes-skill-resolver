@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 
 import httpx
@@ -614,9 +614,9 @@ class _Generation:
     matrix: object  # numpy float64 matrix when available, else None
     dims: frozenset
     state: tuple
-    # Of each row's stored JSON text. A reload takes the vectors whose text did not change from the
-    # published generation; a cache beside it would keep a second copy of them in every process.
-    digests: tuple[bytes, ...]
+    # hash() of each row's stored JSON text. A reload takes the vectors whose text did not change from
+    # the published generation; a cache beside it would keep a second copy of them in every process.
+    texts: tuple[int, ...]
 
 
 _GENERATIONS: dict[str, _Generation] = {}
@@ -769,15 +769,13 @@ def _digest(raw: str) -> bytes:
     return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).digest()
 
 
-def _parse_many(
-    shared: Path, raws: Sequence[str], digests: Sequence[bytes], known: Mapping[bytes, Sequence[float]],
-) -> list[Sequence[float] | None]:
-    """Parsed vectors for stored JSON texts (None for an invalid one), from *known*, then the
-    persistent binary cache in the *shared* store, then a full JSON parse."""
-    found: dict[bytes, Sequence[float]] = {digest: known[digest] for digest in digests if digest in known}
-    found.update(_parsed_cache_get(shared, [digest for digest in dict.fromkeys(digests) if digest not in found]))
+def _parse_many(shared: Path, raws: Sequence[str]) -> list[array | None]:
+    """Parsed vectors for stored JSON texts (None for an invalid one), from the persistent binary
+    cache in the *shared* store, else from a full JSON parse."""
+    digests = [_digest(raw) for raw in raws]
+    found = _parsed_cache_get(shared, digests)
     fresh: dict[bytes, array] = {}
-    result: list[Sequence[float] | None] = []
+    result: list[array | None] = []
     for raw, digest in zip(raws, digests):
         vector = found.get(digest)
         if vector is None:
@@ -791,30 +789,34 @@ def _parse_many(
 
 def _stored_vectors(
     connection: sqlite3.Connection, path: Path, rows: Sequence[int],
-) -> tuple[list[Sequence[float]], list[bytes]] | None:
-    """Parsed vectors of the stored *rows* and the digests of their texts, in order; None if one is
-    gone or invalid. Reads some rows at a time: the JSON text of a whole library is three times the
-    size of its vectors."""
+) -> tuple[list[Sequence[float]], list[int]] | None:
+    """Parsed vectors of the stored *rows* and the hashes of their texts, in order; None if one is
+    gone or invalid. A text that the published generation has too is not parsed again. Reads some
+    rows at a time: the JSON text of a whole library is three times the size of its vectors."""
     current = _GENERATIONS.get(str(path))
-    known: dict[bytes, Sequence[float]] = {}
+    known: dict[int, Sequence[float] | None] = {}
     if current is not None:
-        known = dict(zip(current.digests, current.rows if current.matrix is None else current.matrix))
+        known.update(zip(current.texts, current.rows if current.matrix is None else current.matrix))
     vectors: list[Sequence[float]] = []
-    digests: list[bytes] = []
+    texts: list[int] = []
     for start in range(0, len(rows), 500):
         part = rows[start:start + 500]
         marks = ",".join("?" * len(part))
         raws = dict(connection.execute(f"SELECT rowid, vector FROM document_embeddings WHERE rowid IN ({marks})", part))
         if len(raws) != len(part):
             return None
-        texts = [raws[row] for row in part]
-        keys = [_digest(raw) for raw in texts]
-        for vector in _parse_many(_shared_path(path), texts, keys, known):
+        # Not a digest from hashlib: that gives the interpreter lock away at each text, and in a busy
+        # process waits seconds to get it back.
+        hashes = [hash(raws[row]) for row in part]
+        fresh = {text: raws[row] for text, row in zip(hashes, part) if text not in known}
+        known.update(zip(fresh, _parse_many(_shared_path(path), list(fresh.values()))))
+        for text in hashes:
+            vector = known[text]
             if vector is None:
                 return None
             vectors.append(vector)
-        digests += keys
-    return vectors, digests
+        texts += hashes
+    return vectors, texts
 
 
 def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | None:
@@ -845,15 +847,17 @@ def _load_generation(path: Path, unit_keys: tuple, model: str) -> _Generation | 
         connection.close()
     if loaded is None or _index_state(path) != before:
         return None
-    vectors, digests = loaded
+    vectors, texts = loaded
     dims = frozenset(map(len, vectors))
     matrix = None
     if _np is not None and len(dims) == 1:
-        matrix = _np.array(vectors, dtype=_np.float64)
-        matrix.setflags(write=False)
+        # In one copy. numpy asks for huge pages for an array of this size, and a kernel that is short
+        # of them searches up to a second at each reload. It also gives the interpreter lock away
+        # after each row, and in a busy process waits thousands of times to get it back.
+        matrix = _np.frombuffer(b"".join(vectors), dtype=_np.float64).reshape(len(vectors), -1)
     return _Generation(
         unit_keys, model, tuple(row[1] for row in stored), tuple(row[2] for row in stored),
-        () if matrix is not None else tuple(vectors), matrix, dims, before, tuple(digests),
+        () if matrix is not None else tuple(vectors), matrix, dims, before, tuple(texts),
     )
 
 
@@ -1031,7 +1035,7 @@ def _shared_get(path: Path, keys: Sequence[str]) -> dict[str, str]:
             return {}  # nothing is stored yet: a process of the version before is creating the store
         raise SemanticUnavailable("Shared vector store is unreadable") from exc
     items = list(found.items())
-    parsed = _parse_many(path, [raw for _key, raw in items], [_digest(raw) for _key, raw in items], {})
+    parsed = _parse_many(path, [raw for _key, raw in items])
     return {key: raw for (key, raw), vector in zip(items, parsed) if vector is not None}
 
 
@@ -1085,6 +1089,11 @@ class _Obsolete(RuntimeError):
     """The planned index change no longer matches the stored index; plan again."""
 
 
+# Whether the files still say what is about to be stored. Every writer is asked inside its publishing
+# transaction: about the given skills, or about the whole library when it is None.
+_StillCurrent = Callable[[Collection[str] | None], bool]
+
+
 class _Deferred(RuntimeError):
     """More new chunks would need the provider than the caller allows (the startup warm-up allows
     none; the worker's first refresh pays for them)."""
@@ -1117,7 +1126,7 @@ def _current_rows(connection: sqlite3.Connection) -> dict[tuple, tuple]:
 def _sync_index(
     connection: sqlite3.Connection, units: Sequence[_IndexUnit], limits: ModelLimits,
     config: SemanticConfig, on_embedding_request: Callable[[], None] | None,
-    still_current: Callable[[], bool] | None = None, max_new: int | None = None,
+    still_current: _StillCurrent, max_new: int | None = None,
 ) -> bool:
     """Bring the profile index to exactly *units*. Returns True when it wrote anything.
 
@@ -1125,9 +1134,10 @@ def _sync_index(
     batches -- with no SQLite transaction open, so readers and other writers never wait on the
     network. Each accepted batch is kept in the shared cache immediately, so a later failure
     never makes a retry pay for it again. Publication is one short write transaction that first
-    re-reads the index, re-plans against it, and aborts (``_Obsolete``) if the library changed
-    (``still_current``) or a needed vector is missing, so an older plan can never overwrite a
-    newer index. Nothing is written to the index unless every changed chunk has a vector. A shared
+    re-reads the index, re-plans against it, and aborts (``_Obsolete``) if what it would store or
+    delete was edited again (``still_current``, given the skills whose text changes, or None when
+    skills come or go) or a needed vector is missing, so an older plan can never overwrite a newer
+    index. Nothing is written to the index unless every changed chunk has a vector. A shared
     store that cannot be read raises before any provider call (reading it as empty would re-buy
     every changed chunk); one that cannot be written still gets the paid vectors into this index,
     and the failure is raised after publication so the caller backs off without re-buying them."""
@@ -1172,12 +1182,16 @@ def _sync_index(
         connection.execute(
             "CREATE TABLE IF NOT EXISTS document_embeddings (name TEXT NOT NULL, document TEXT NOT NULL, chunk INTEGER NOT NULL, identity TEXT NOT NULL, model TEXT NOT NULL, vector TEXT NOT NULL, PRIMARY KEY (name, document, chunk))"
         )
-        if still_current is not None and not still_current():
-            raise _Obsolete("skill library changed before publication")
         # Deletions retire an edited-away reference file, a removed skill, a renamed document and
         # the surplus chunks of a shorter document; a stale row would keep scoring against text
         # that is gone.
-        stale, changed = _plan(_current_rows(connection), units, config.model)
+        current = _current_rows(connection)
+        stale, changed = _plan(current, units, config.model)
+        edited = {name for name, *_ in stale} | {unit.name for unit in changed}
+        kept = {name for name, *_ in current} & {unit.name for unit in units}
+        # New text only concerns its own skill. Which skills there are takes the whole library to say.
+        if not still_current(edited if edited <= kept else None):
+            raise _Obsolete("the skills to store changed again")
         rows = []
         for unit in changed:
             raw = have.get(_shared_key(config.model, unit.text))
@@ -1234,7 +1248,7 @@ def seed_shared(path: Path, units: Sequence[_IndexUnit], model: str) -> int:
 
 
 def warm_generation(
-    candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig,
+    candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig, *, still_current: _StillCurrent,
 ) -> _Generation | None:
     """Startup preparation: compile units, share this profile's already-paid vectors, then fill
     the index only from vectors already in the shared store (never a provider call; the worker's
@@ -1248,7 +1262,7 @@ def warm_generation(
     generation = _load_generation(path, keys, config.model) if path.is_file() else None
     if generation is None:
         try:
-            refresh(candidates, path, config, max_new=0)
+            refresh(candidates, path, config, still_current=still_current, max_new=0)
         except (_Deferred, _Obsolete, SemanticUnavailable, sqlite3.Error):
             pass
         generation = _load_generation(path, keys, config.model) if path.is_file() else None
@@ -1277,7 +1291,7 @@ def current_generation(
 
 def refresh(
     candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig, *,
-    still_current: Callable[[], bool] | None = None, max_new: int | None = None,
+    still_current: _StillCurrent, max_new: int | None = None,
     on_embedding_request: Callable[[], None] | None = None,
 ) -> _Generation:
     """Bring the index for *candidates* up to date without answering a query, then publish and
@@ -1289,28 +1303,29 @@ def refresh(
         raise SemanticUnavailable(f"Embedding model {config.model!r} is not supported")
     units, keys = _units_for(candidates, limits.input_tokens)
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        connection = sqlite3.connect(path, timeout=config.timeout, isolation_level=None)
+    # Twice: another process can store newer text before this one has read the index back. The second
+    # plan then finds itself obsolete.
+    for _attempt in range(2):
         try:
-            _sync_index(
-                connection, units, limits, config, on_embedding_request,
-                still_current=still_current, max_new=max_new,
-            )
-        finally:
-            connection.close()
-    except sqlite3.Error as exc:
-        raise SemanticUnavailable("Semantic index unavailable") from exc
-    generation = _load_generation(path, keys, config.model)
-    if generation is None:
-        raise SemanticUnavailable("Semantic index vector is corrupt; no stale results returned")
-    if still_current is not None and not still_current():
-        raise _Obsolete("skill library changed before publication")
-    _GENERATIONS[str(path)] = generation
-    return generation
+            connection = sqlite3.connect(path, timeout=config.timeout, isolation_level=None)
+            try:
+                _sync_index(
+                    connection, units, limits, config, on_embedding_request,
+                    still_current=still_current, max_new=max_new,
+                )
+            finally:
+                connection.close()
+        except sqlite3.Error as exc:
+            raise SemanticUnavailable("Semantic index unavailable") from exc
+        generation = _load_generation(path, keys, config.model)
+        if generation is not None:
+            _GENERATIONS[str(path)] = generation
+            return generation
+    raise SemanticUnavailable("Semantic index vector is corrupt; no stale results returned")
 
 
 def recommendations(
-    query: str, candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig,
+    query: str, candidates: Sequence[SkillCandidate], path: Path, config: SemanticConfig, *, still_current: _StillCurrent,
 ) -> Scores:
     """Skill- and document-level scores from a per-chunk index, validated against *candidates* at
     query time: instruction bodies and reference files are embedded separately, an oversized
@@ -1340,7 +1355,7 @@ def recommendations(
             # Bring the index up to date: provider work runs with no SQLite transaction open, and
             # publication is one short transaction that re-plans against the stored rows.
             try:
-                refresh(candidates, path, config)
+                refresh(candidates, path, config, still_current=still_current)
             except _Obsolete:
                 continue
             generation = _GENERATIONS.get(key)

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 import contextvars
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
@@ -21,7 +21,7 @@ import stat as stat_module
 import sys
 import threading
 import time
-from typing import Literal, cast
+from typing import Any, Literal, cast
 import uuid
 
 import httpx
@@ -236,36 +236,42 @@ def _still_valid(manifest: tuple[tuple, ...], recorded: tuple) -> bool:
     return True
 
 
+def _for_bookkeeping(path: str, roots: Collection[str]) -> bool:
+    """Whether *path* is a search root itself, or in a folder that native discovery takes no skill
+    from. Hermes writes there all the time: ``.usage.json`` on every skill_view, the curator ledger
+    on every skill_manage, a new file in ``.locks`` for every skill that is edited for the first time."""
+    from agent.skill_utils import EXCLUDED_SKILL_DIRS
+
+    return path in roots or any(
+        not EXCLUDED_SKILL_DIRS.isdisjoint(path[len(root):].split(os.sep)) for root in _above(path, roots)
+    )
+
+
 def _scan_change(manifest: tuple[tuple, ...], before: tuple, roots: Collection[str]) -> str | None:
     """The first dependency that moved since *before* was recorded, or None if a scan run in
     between saw a library that held still.
 
-    Strict, with one exception: a search root may change its own metadata while its relevant
-    entries stay the same. Hermes writes bookkeeping at the library root (``.usage.json`` on every
-    skill_view, the curator ledger on every skill_manage), discovery never reads it, and a strict
-    check let those writes discard scan after scan on a busy library. Deeper directories stay
+    Strict, with one exception: a folder for bookkeeping may change its own metadata while its
+    relevant entries stay the same. Discovery never reads what Hermes writes there, and a strict
+    check let those writes discard scan after scan on a busy library. Other directories stay
     strict, so a skill folder that appears and vanishes mid-scan still discards the scan."""
     for (path, is_dir, full), (key, names) in zip(manifest, before):
         current = _stat_key(path)
         if current == key and (not is_dir or _relevant_entries(path, full) == names):
             continue
-        if is_dir and path in roots and _same_place(current, key) and _relevant_entries(path, full) == names:
+        if is_dir and _for_bookkeeping(path, roots) and _same_place(current, key) and _relevant_entries(path, full) == names:
             continue
         return path
     return None
 
 
-def _process_scan_lock() -> threading.Lock:
-    """One discovery scan at a time in this process. Every profile in a gateway imports its own
-    copy of this module, so a module global would give each profile its own lock. Profiles share
-    one library, and parallel scans each took many times longer than a lone scan, which let
-    library writes land inside nearly every scan."""
+def _process_state() -> dict[str, Any]:
+    """What all profiles of a gateway share. Every one of them imports its own copy of this module,
+    so a module global would be one per profile."""
     import types
 
-    shared = sys.modules.setdefault(
-        "_hermes_skill_recommendations_process", types.ModuleType("_hermes_skill_recommendations_process"),
-    )
-    return shared.__dict__.setdefault("scan_lock", threading.Lock())
+    name = "_hermes_skill_recommendations_process"
+    return sys.modules.setdefault(name, types.ModuleType(name)).__dict__
 
 
 _CANDIDATE_CACHE: tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, ...]] | None = None
@@ -276,7 +282,28 @@ _CANDIDATE_CACHE: tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, 
 _PROJECT_CACHE_LIMIT = 4
 _PROJECT_CANDIDATE_CACHE: dict[tuple[str, ...], tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, ...]]] = {}
 _DISCOVERY_LOCK = threading.Lock()
-_SCAN_LOCK = _process_scan_lock()
+# One discovery scan at a time in this process. Profiles share one library, and parallel scans each
+# took many times longer than a lone scan, which let library writes land inside nearly every scan.
+_SCAN_LOCK: threading.Lock = _process_state().setdefault("scan_lock", threading.Lock())
+_SCAN_SWITCH_INTERVAL = 0.0005
+
+
+@contextmanager
+def _short_switch_interval() -> Iterator[None]:
+    """For the time of a scan, which holds `_SCAN_LOCK`. A scan opens thousands of files, and each
+    gives the interpreter lock away. Beside busy threads it then waits a whole switch interval to
+    get it back: native discovery that takes 1.2 seconds alone took 3 minutes beside two of them,
+    and 9 seconds with this interval. The other waiting threads get their turn sooner as well.
+
+    Hermes does the same for its MCP discovery, and each of the two can end while the other still
+    runs. So a scan leaves the longest interval that is set now or that a scan here ever found."""
+    state = _process_state()
+    usual = state["switch_interval"] = max(state.get("switch_interval", 0.0), sys.getswitchinterval())
+    sys.setswitchinterval(min(usual, _SCAN_SWITCH_INTERVAL))
+    try:
+        yield
+    finally:
+        sys.setswitchinterval(max(usual, sys.getswitchinterval()))
 
 
 # How this version stores its index and its saved discovery, and part of their file names. A process
@@ -470,6 +497,12 @@ def _above(path: str, folders: Collection[str]) -> list[str]:
     return found
 
 
+def _inside(rows: Mapping[tuple, tuple], folders: Collection[str]) -> dict[tuple, tuple]:
+    """Those of *rows* that describe one of *folders* or something in it."""
+    within = tuple(f"{folder}/" for folder in folders)
+    return {row: state for row, state in rows.items() if f"{row[0]}/".startswith(within)}
+
+
 def _reread(item: SkillCandidate, *, body: bool, references: bool) -> SkillCandidate | None:
     """*item* with the text its files hold now; None when its SKILL.md changed above the body."""
     from tools.skills_tool import _parse_frontmatter, _read_skill_text, _skill_reference_documents
@@ -498,12 +531,16 @@ def _reread(item: SkillCandidate, *, body: bool, references: bool) -> SkillCandi
 _Discovery = tuple[object, tuple[tuple, ...], tuple, tuple[SkillCandidate, ...]]
 
 
-def _updated(entry: _Discovery, roots: Collection[str]) -> _Discovery | None:
+def _updated(entry: _Discovery, roots: Collection[str], *, spoiled: bool = False) -> _Discovery | None:
     """*entry* brought up to date when all that changed since is text of skills that it lists: the
     body of a SKILL.md, or files under a skill's ``references``. Native discovery takes everything
     else it says about a skill from the frontmatter and the folder names, so such an edit replaces
     documents and nothing more. None for anything else, or when in doubt: that needs native
-    discovery."""
+    discovery. Raises ``SkillLibraryChanging`` when one of those skills was edited meanwhile.
+
+    A *spoiled* entry comes from a scan during which the library changed. It can hold what was there
+    for a moment only, or frontmatter that is half old and half new. So nothing but files under
+    ``references`` may differ, and all of that skill's are read again."""
     key, manifest, recorded, candidates = entry
     skill_files = {path for path, is_dir, _full in manifest if not is_dir and os.path.basename(path) == "SKILL.md"}
     folders = {os.path.dirname(path) for path in skill_files}
@@ -519,17 +556,21 @@ def _updated(entry: _Discovery, roots: Collection[str]) -> _Discovery | None:
         now = _stat_key(path)
         if now == before:
             continue
-        if full or before[-1] is not None:
-            return None  # a trusted project, where native discovery checks each file; or a link, or nothing, before
+        if full:
+            return None  # a trusted project, where native discovery checks each file
+        owners = _above(path, folders)
+        inside = {folder for folder in owners if f"{path}/".startswith(f"{folder}/references/")}
+        if spoiled and not inside and not _for_bookkeeping(path, roots):
+            return None
         entries = _relevant_entries(path, full) if is_dir else None
-        if is_dir and entries == names and _same_place(now, before):
-            rows[row] = (now, names)  # what is inside has rows of its own
+        if is_dir and entries == names and _same_place(now, before) and not (spoiled and inside):
+            rows[row] = (now, names)  # what is inside has rows of its own, also behind a link
             continue
+        if before[-1] is not None:
+            return None  # a link, or nothing, before
         gone = now[1] == "missing"
         if not gone and (now[-1] is not None or now[6:] != before[6:] or (is_dir and not _same_place(now, before))):
             return None  # other rights, a link, or another folder in its place
-        owners = _above(path, folders)
-        inside = {folder for folder in owners if f"{path}/".startswith(f"{folder}/references/")}
         if inside and inside <= listed.keys() and path not in skill_files:
             references |= inside
         elif path in skill_files and not inside and not gone and owners[0] in listed:
@@ -560,11 +601,25 @@ def _updated(entry: _Discovery, roots: Collection[str]) -> _Discovery | None:
         if item is None:
             return None
         result[listed[folder]] = item
-    manifest, recorded = tuple(rows), tuple(rows.values())
-    # A writer at work: a text just read may be gone again, or no longer be one to serve.
-    if _unwatched(manifest, recorded) or _scan_change(manifest, recorded, roots) or _library_state()[0] != key:
+    # A writer at work on one of these skills: its text just read may be gone again, or no longer be
+    # one to serve. An edit elsewhere is newer than what is recorded here, so the next look finds it.
+    read = _inside(rows, bodies | references)
+    if changed := _unwatched(tuple(read), tuple(read.values())) or _scan_change(tuple(read), tuple(read.values()), roots):
+        raise SkillLibraryChanging(f"{changed} changed while its text was read; retry shortly")
+    if _library_state()[0] != key:
         return None
-    return key, manifest, recorded, candidates if result == list(candidates) else tuple(result)
+    return key, tuple(rows), tuple(rows.values()), candidates if result == list(candidates) else tuple(result)
+
+
+def _updated_between_edits(
+    entry: _Discovery, roots: Collection[str], *, spoiled: bool = False,
+) -> _Discovery | None:
+    """`_updated`, tried again when the same skill is edited meanwhile. After the third time the
+    caller has to wait: native discovery takes longer, so the same writer would spoil that as well."""
+    for _attempt in range(2):
+        with suppress(SkillLibraryChanging):
+            return _updated(entry, roots, spoiled=spoiled)
+    return _updated(entry, roots, spoiled=spoiled)
 
 
 def _save_discovery(path: Path, entry: _Discovery) -> None:
@@ -600,7 +655,7 @@ def _candidates() -> tuple[SkillCandidate, ...]:
         if cached is not None and cached[0] == key and _still_valid(cached[1], cached[2]):
             return cached[3]
         started = time.monotonic()
-        entry = _updated(cached, roots) if cached is not None and cached[0] == key else None
+        entry = _updated_between_edits(cached, roots) if cached is not None and cached[0] == key else None
         # A project scope keeps discovery in memory only: each Kanban card is a new process in a new
         # worktree, so a saved file would never be read again and would leave one per card.
         path = home / f"cache/skills/discovery-v{_LAYOUT}.json"
@@ -609,7 +664,8 @@ def _candidates() -> tuple[SkillCandidate, ...]:
             saved = _read_discovery(path)
             _SAVED_STATE[str(path)] = state
             if saved is not None and saved[0] == key:
-                entry = saved if _still_valid(saved[1], saved[2]) else _updated(saved, roots)
+                with suppress(SkillLibraryChanging):
+                    entry = saved if _still_valid(saved[1], saved[2]) else _updated_between_edits(saved, roots)
             if saved is not None and entry is None:
                 logger.info("skill_discovery cache_rejected: stale")
         if entry is not None:
@@ -624,7 +680,7 @@ def _candidates() -> tuple[SkillCandidate, ...]:
         for attempt in (1, 2):
             failure: SkillDiscoveryFailed | None = None
             # Wait for any other profile's scan first, so this scan's window holds only itself.
-            with _SCAN_LOCK:
+            with _SCAN_LOCK, _short_switch_interval():
                 started = time.monotonic()
                 manifest = _dependency_manifest(roots, full_roots)
                 before = _record(manifest)
@@ -632,9 +688,16 @@ def _candidates() -> tuple[SkillCandidate, ...]:
                     result = _discover_candidates()
                 except SkillDiscoveryFailed as error:
                     failure = error
-                changed = _unwatched(manifest, before) or _scan_change(manifest, before, root_set)
+                unwatched = _unwatched(manifest, before)
+                changed = unwatched or _scan_change(manifest, before, root_set)
             if changed is None and _library_state()[0] != key:
                 changed = "<library roots or configuration>"
+            entry = (key, manifest, before, result)
+            if changed is not None and failure is None and unwatched is None:
+                # On a busy library some reference file is edited during nearly every scan.
+                with suppress(SkillLibraryChanging):
+                    if (completed := _updated_between_edits(entry, roots, spoiled=True)) is not None:
+                        entry, changed = completed, None
             if changed is not None:
                 logger.info("skill_discovery scan_discarded attempt=%d ms=%.1f changed=%s",
                             attempt, (time.monotonic() - started) * 1000, changed)
@@ -644,27 +707,30 @@ def _candidates() -> tuple[SkillCandidate, ...]:
                 continue
             if failure is not None:
                 raise failure  # the library held still: a real defect
-            entry = (key, manifest, before, result)
             _store_discovery(project, entry)
             logger.info("skill_discovery scanned ms=%.1f", (time.monotonic() - started) * 1000)
             if not project:
                 _save_discovery(path, entry)
-            return result
+            return entry[3]
         # The library kept changing through every attempt: the last scan may mix old and new
         # files, and indexing it could delete rows that are still valid. Fail closed.
         raise SkillLibraryChanging("Skill library changed during discovery; retry shortly")
 
 
-def _candidates_current(candidates: tuple[SkillCandidate, ...]) -> bool:
-    """True when *candidates* is still exactly what discovery would return (no re-discovery)."""
+def _candidates_current(candidates: tuple[SkillCandidate, ...], names: Collection[str] | None) -> bool:
+    """True when discovery would still return *candidates* (no re-discovery). With *names*, when it
+    would still read the same in those skills: an edit to another one can wait for the next refresh."""
     try:
         key, _roots = _library_state()
     except Exception:
         return False
     cached = _cached_discovery(tuple(key[1]))
-    if cached is None or cached[3] is not candidates:
+    if cached is None or cached[3] is not candidates or cached[0] != key:
         return False
-    return cached[0] == key and _still_valid(cached[1], cached[2])
+    rows = dict(zip(cached[1], cached[2]))
+    if names is not None:
+        rows = _inside(rows, {item.directory for item in candidates if item.name in names})
+    return _still_valid(tuple(rows), tuple(rows.values()))
 
 
 # (the phrase as a plain-text prefilter, its pattern); the prefilter is None when case folding could
@@ -2020,7 +2086,12 @@ def register(ctx: PluginContext) -> None:
         index = _index_path(get_hermes_home(), _library_state()[0][1])
 
         def retrieve_inline(queries: Sequence[str], client: httpx.Client) -> list[Scores]:
-            return [recommendations(text, candidates, index, _unfiltered(key, model)) for text in queries]
+            return [
+                recommendations(
+                    text, candidates, index, _unfiltered(key, model),
+                    still_current=lambda names: _candidates_current(candidates, names),
+                ) for text in queries
+            ]
 
         reply = answer(query, _snapshot(candidates, None), retrieve_inline if key else None, key, "fresh")
         try:
@@ -2171,7 +2242,10 @@ class _Refresher:
         started = time.monotonic()
         try:
             candidates = _candidates()
-            generation = warm_generation(candidates, self.path, SemanticConfig(api_key="", model=self.model()))
+            generation = warm_generation(
+                candidates, self.path, SemanticConfig(api_key="", model=self.model()),
+                still_current=lambda names: not self.stop.is_set() and _candidates_current(candidates, names),
+            )
             if generation is not None:
                 self.publish(candidates, generation)
             elif not _profile_voyage_key(self.home):
@@ -2242,7 +2316,7 @@ class _Refresher:
         try:
             generation = refresh(
                 candidates, self.path, SemanticConfig(api_key=key, model=model),
-                still_current=lambda: not self.stop.is_set() and _candidates_current(candidates),
+                still_current=lambda names: not self.stop.is_set() and _candidates_current(candidates, names),
                 on_embedding_request=counted,
             )
         except _Obsolete:
