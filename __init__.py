@@ -1112,10 +1112,10 @@ def _previous_assistant_message(history: object, session_id: str) -> str:
     (native ``strip_think_blocks``). Credentials are redacted here, before the text can reach the
     embedding, rerank or Jev request."""
     from agent.agent_runtime_helpers import strip_think_blocks
-    from agent.context_compressor import is_compaction_summary_message
-    try:  # Hermes after upstream db4d50b9e7 keeps the shared message rules in session_rules.turns
-        from session_rules.turns import flatten_message_text
+    try:  # Current Hermes keeps both message rules in session_rules.turns.
+        from session_rules.turns import flatten_message_text, is_compaction_summary_message
     except ImportError:  # older Hermes cores
+        from agent.context_compressor import is_compaction_summary_message
         from agent.message_content import flatten_message_text
     from agent.retrieval_query import human_view
 

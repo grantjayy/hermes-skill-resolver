@@ -80,7 +80,7 @@ class ApprovalContextTests(unittest.TestCase):
         return section(self.wire.jevs[index], "state")
 
     def test_latest_visible_final_answer_reaches_both_jev_stages(self) -> None:
-        from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
+        from session_rules.turns import COMPRESSED_SUMMARY_METADATA_KEY
 
         history: list[JsonObject] = [
             {"role": "user", "content": "What is the weather?"},
