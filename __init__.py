@@ -2363,9 +2363,9 @@ _REFRESHERS: list[_Refresher] = []
 
 
 def _in_job_process() -> bool:
-    """Whether this is the process that Hermes starts for one run of a scheduled job. It runs the
-    job's script and submits the agent turn, if there is one, to the gateway, so nothing in it
-    reads the index. Hermes loads plugins before it sets any other sign of such a process."""
+    """Whether this is the process that Hermes starts for one run of a scheduled job. It runs a
+    script or hands the job to the gateway, where every agent turn runs, so nothing in it reads
+    the index. Hermes loads plugins before it sets any other sign of such a process."""
     return "--external-worker-file" in sys.argv
 
 
