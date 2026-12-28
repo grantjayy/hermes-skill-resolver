@@ -1586,6 +1586,35 @@ def test_background_refresh_reindexes_edits_before_the_next_turn(
     assert len(embeddings.requests) == failed_at  # no retry storm while backing off
 
 
+def test_a_scheduled_job_process_loads_no_index_and_can_still_query(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A job's own process runs a script and exits, so loading the plugin there starts no worker.
+    A turn does not wait for one, and skill_query finds skills without it."""
+    import sys
+    import threading
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    directory = home / "skills/steady"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("---\nname: steady\ndescription: Steady notes\n---\nBUILD steps.\n")
+    monkeypatch.setattr(sys, "argv", ["scheduler.py", "--external-worker-file", "job.json", "--ack-file", "job.ready"])
+    before = set(threading.enumerate())
+    embeddings, query = _ready(home, monkeypatch, refresh=_QUIET_REFRESH)
+    started = {thread.name for thread in set(threading.enumerate()) - before}
+    assert "hermes-skill-resolver-refresh" not in started
+
+    with caplog.at_level("INFO"):
+        assert _turn("walk me through the build steps") == ""
+    assert "skipped reason=no_snapshot waited_ms=0.0" in _turn_log(caplog)
+    assert embeddings.requests == []
+
+    result = query("build")
+    assert result["success"] is True and result["semantic_status"] == "fresh"
+    assert [row["name"] for row in result["semantic"]] == ["steady"]
+
+
 def test_reviewer_skill_writes_wake_the_refresher_and_staged_writes_do_not(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

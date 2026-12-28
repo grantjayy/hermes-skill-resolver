@@ -64,7 +64,7 @@ Vectors are stored once per model and exact chunk text in the shared store. Each
 
 Normally `skill_query` serves the snapshot that the background worker last published, as turns do. It runs no discovery and embeds only the query. These answers report `semantic_status: "snapshot"`. They can miss an edit until the worker's next refresh. A successful `skill_manage` write wakes the worker at once, and the poll catches other edits.
 
-`skill_query` discovers inline instead when `refresh.enabled` is false, when no snapshot exists yet, or when the calling context has trusted project skill directories. The inline path checks the library and the index at query time and checks the metadata again after the provider calls. It reports `"fresh"`, or `"stale"` when the library changed during the query.
+`skill_query` discovers inline instead when `refresh.enabled` is false, when no snapshot exists yet, in a scheduled job's own process, or when the calling context has trusted project skill directories. The inline path checks the library and the index at query time and checks the metadata again after the provider calls. It reports `"fresh"`, or `"stale"` when the library changed during the query.
 
 A query with trusted project skill directories keeps its own discovery in memory for the four most recently used project scopes. It never writes the saved discovery. It uses its own index, named by a digest of the main checkout of the project root, so every worktree of one repository shares it.
 
@@ -164,6 +164,8 @@ Other edits can land while the worker reads. An edit to another skill does not h
 Each profile saves validated discovery, after every scan and otherwise at most every 10 minutes. A restart reuses it when the library key matches, and brings its text up to date the same way. Saved data that needs a scan or is malformed logs `cache_rejected`. A failed cache write logs `cache_write_failed`.
 
 A discovery failure keeps the last snapshot and logs the skill, path and error class. When only files under `references/` changed during a scan, the references of those skills are read again and the scan counts. What Hermes writes for its own bookkeeping, at a search root or in a folder such as `.locks`, does not matter. Any other change during a scan discards it, because the scan can hold something that was there for a moment only, or frontmatter that is half old and half new. A library that keeps changing keeps the snapshot, and the worker retries after a pause. The pause doubles per attempt, from 1.5 seconds up to the poll interval. Each discarded scan logs `skill_discovery scan_discarded attempt=<n> ms=<scan time> changed=<first path that moved>`. Profiles in one gateway process scan one at a time. While a scan runs, the interpreter's thread switch interval is 0.5 ms: a scan opens thousands of files and waits for the interpreter lock after each, so beside busy threads it would take minutes instead of seconds.
+
+The process that Hermes starts for one run of a scheduled job has no background worker and loads no index. It runs the job's script and submits the agent turn, if there is one, to the gateway, which has the index. A `skill_query` call in such a process discovers inline.
 
 `refresh.enabled: false` keeps only the one-time startup preparation. It reuses stored vectors but requests no new document embeddings. Recommendations stay frozen until the process restarts.
 
