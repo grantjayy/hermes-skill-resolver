@@ -2362,13 +2362,24 @@ class _Refresher:
 _REFRESHERS: list[_Refresher] = []
 
 
+def _in_job_process() -> bool:
+    """Whether this is the process that Hermes starts for one run of a scheduled job. It runs a
+    script or hands the job to the gateway, where every agent turn runs, so nothing in it reads
+    the index. Hermes loads plugins before it sets any other sign of such a process."""
+    return "--external-worker-file" in sys.argv
+
+
 def _start_refresher(ctx: PluginContext) -> _Refresher:
     """Start this profile's background worker in a copy of the registering context (Hermes home
     is context-local). ``refresh.enabled: false`` keeps only the one-shot startup warm-up, so turn
     recommendations stay frozen at what it published (none when the stored index did not match the
-    library) until the process restarts."""
+    library) until the process restarts. In a scheduled job's process the worker never runs, and
+    ``skill_query`` discovers inline."""
     worker = _Refresher(ctx)
     _REFRESHERS.append(worker)
+    if _in_job_process():
+        worker.startup_done.set()  # nothing is coming, so nothing may wait for it
+        return worker
     enabled = _setting(ctx, "refresh.enabled", True) is not False
     ctx.on_unload(worker.shutdown)
     if enabled:

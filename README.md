@@ -88,7 +88,7 @@ When the profile has no `plugins.entries.hermes-skill-resolver.settings`, the pl
 
 ## How it works
 
-A background worker in each profile reads the skill library through the Hermes skill listing. It splits each `SKILL.md` and each `.md` or `.json` file under `references/` into chunks. It embeds the chunks with Voyage and stores the vectors in SQLite under `cache/skills/`. Profiles under one Hermes home share the stored vectors, so the worker embeds an edit only once.
+A background worker in each profile reads the skill library through the Hermes skill listing. It splits each `SKILL.md` and each `.md` or `.json` file under `references/` into chunks. It embeds the chunks with Voyage and stores the vectors in SQLite under `cache/skills/`. Profiles under one Hermes home share the stored vectors, so the worker embeds an edit only once. The process of a scheduled job has no worker, because the job's agent turn runs in the gateway.
 
 On each user turn, the `pre_llm_call` hook runs two rounds of parallel requests:
 
