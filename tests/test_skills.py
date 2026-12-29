@@ -2234,6 +2234,36 @@ def test_discovery_write_failure_keeps_valid_in_memory_candidates(
     assert any("Changed CARTOGRAPHY" in document.text for candidate in candidates for document in candidate.documents)
 
 
+def test_a_save_removes_what_a_process_that_ended_during_one_left_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short command can be over before the background worker has saved. Its unfinished file stays,
+    as large as the whole saved discovery, until a later save removes it."""
+    import subprocess
+    import sys
+    import time as clock
+    import hermes_constants
+
+    home = hermes_constants.get_hermes_home()
+    directory, _query, _embeddings = _library_with_reference(home, monkeypatch)
+    saved = home / "cache/skills/discovery-v2.json"
+    # The host names the unfinished file, so real processes end inside the host's own write.
+    ends_while_saving = (
+        "import os, sys; from utils import atomic_json_write;"
+        " atomic_json_write(sys.argv[1], {'candidates': object()}, default=lambda _: os._exit(7))"
+    )
+    for _ in range(2):
+        ended = subprocess.run([sys.executable, "-c", ends_while_saving, str(saved)], cwd=Path(hermes_constants.__file__).parent)
+        assert ended.returncode == 7
+    abandoned, recent = saved.parent.glob(".discovery*")
+    two_hours_ago = clock.time() - 7200
+    for path in (abandoned, saved):  # an update saves only over a file that is old enough
+        os.utime(path, (two_hours_ago, two_hours_ago))
+    (directory / "references/deep/notes.md").write_text("Changed CARTOGRAPHY notes.\n")
+    _plugin(home)._candidates()
+    assert "Changed CARTOGRAPHY" in saved.read_text()
+    assert not abandoned.exists()
+    assert recent.exists()  # its process can still be writing
+
+
 @pytest.mark.parametrize("unload, timeout", [(False, 30), (False, 0), (True, 0)])
 def test_concurrent_first_hooks_wait_once_and_unload_releases_waiters(
     monkeypatch: pytest.MonkeyPatch,
