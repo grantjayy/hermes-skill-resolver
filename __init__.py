@@ -314,6 +314,8 @@ _LAYOUT = 2
 # Between saves of a discovery that was only updated: writing it takes longer than several updates,
 # and a process that starts from an older one updates it the same way.
 _SAVE_SECONDS = 600.0
+# A save takes seconds, so an unfinished file this old belongs to a process that ended during one.
+_ABANDONED_SECONDS = 3600.0
 # The saved file as this process last wrote or read it, so that it is read again only when another
 # process has replaced it.
 _SAVED_STATE: dict[str, tuple] = {}
@@ -634,6 +636,22 @@ def _save_discovery(path: Path, entry: _Discovery) -> None:
         _SAVED_STATE[str(path)] = _stat_key(str(path))
     except Exception as error:
         logger.warning("skill_discovery cache_write_failed: %s", type(error).__name__)
+    _remove_abandoned_saves(path.parent)
+
+
+def _remove_abandoned_saves(folder: Path) -> None:
+    """Delete what processes left behind that ended while they saved, whatever version they ran.
+    Such a process cannot do it itself: the save runs in a daemon thread, and a short command can be
+    over before it is done. Each file is as large as the whole saved discovery."""
+    for unfinished in folder.glob(".discovery*.tmp"):
+        try:
+            if time.time() - unfinished.stat().st_mtime > _ABANDONED_SECONDS:
+                unfinished.unlink()
+                logger.info("skill_discovery removed_unfinished: %s", unfinished.name)
+        except FileNotFoundError:  # another process removed or finished it
+            continue
+        except OSError as error:
+            logger.warning("skill_discovery remove_unfinished_failed: %s", type(error).__name__)
 
 
 def _candidates() -> tuple[SkillCandidate, ...]:

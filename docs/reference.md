@@ -12,7 +12,7 @@ No stored path contains the plugin ID, so a renamed install reuses everything an
 
 - `cache/skills/semantic_index-v2.sqlite`: the profile index.
 - `cache/skills/semantic_index-v2-project-<digest>.sqlite`: one index per trusted project.
-- `cache/skills/discovery-v2.json`: the saved discovery.
+- `cache/skills/discovery-v2.json`: the saved discovery. A process that ends during a save leaves an unfinished `.discovery-v2_*.tmp` beside it. The next save of any process removes such files once they are an hour old.
 - `<Hermes home>/cache/skills/shared_vectors.sqlite`: the vectors that every profile under one Hermes home shares.
 - `cache/scratch/skill-recommendation-*`: the turn receipts.
 
