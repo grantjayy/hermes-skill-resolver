@@ -179,6 +179,8 @@ The refusal sends the agent to `edit_policy` in the skill's frontmatter. State t
 
 The hook reads the arguments after the same coercion that the tool applies. When the background review sends a `skill_manage` call without a readable skill name, it refuses the call. A value that is not a list of names protects nothing and logs a warning. A skill that a trusted project keeps in its own repository is not protected, also when it has a listed name. The hook does not read shell commands, so it stops an agent's normal editing and is no security boundary.
 
+On a busy machine the walk over the library can be slow. Hermes refuses every tool of every session for a minute after a hook that overran `plugins.hook_callback_timeout` (30 seconds by default). So the check ends after two thirds of that time, refuses its own call with a request to send it again, and logs a warning. Other tools go on.
+
 ## Log fields
 
 A turn logs one `skill_recommendation` line. Its fields are `path=`, `exact=`, `semantic=`, `disabled=`, `anti=`, `loaded=`, `embed_ms=`, `sweep=`, `sweep_ms=`, `jev=`, `jev_ms=`, `rerank=`, `rerank_ms=`, `pool=`, `passed=`, `name_dropped=`, `embedding_requests=`, `snapshot_age_s=`, `waited_ms=` and `ms=`. `sweep=` is `off`, `no_credential`, `ok`, `partial` or `failed`. `jev=` is the check: `off`, `no_credential`, `ok`, `failed` or `skipped`. `rerank=` is `off`, `ok`, `failed` or `skipped`. A receipt that cannot be written logs `skill_recommendation receipt_failed`. `skill_query` logs a `skill_query` line with the same stage fields and `source=snapshot` or `source=inline`.
