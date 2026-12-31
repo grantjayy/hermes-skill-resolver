@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from harness import Profile, Skill, Wire, provider_boundary, settings, stop_plugins
+from harness import PLUGIN_ID, Profile, Skill, Wire, provider_boundary, settings, stop_plugins
 
 SKILLS = (
     Skill("coding-loop", "Run the coding loop.", "Original coding loop body."),
@@ -168,6 +170,38 @@ class StableSkillGuardTests(unittest.TestCase):
         result = self.call_from("local", "skill_manage", {"operations": [self.edit("coding-loop-guide")]})
         self.assertIn("stable skill(s) coding-loop-guide", result)
         self.assertIn("Original coding loop body.", self.body("coding-loop"))
+
+    def test_a_folder_name_wins_over_the_displayed_name_of_a_stable_skill(self) -> None:
+        path = self.profile.home / "skills" / "coding-loop" / "SKILL.md"
+        path.write_text(path.read_text().replace("name: coding-loop", "name: deploy-notes"))
+        result = self.call_from("local", "skill_manage", {"operations": [self.edit("deploy-notes")]})
+        self.assertNotIn("stable skill", result)
+        self.assertIn("Changed deploy body.", self.body("deploy-notes"))
+
+    def test_a_slow_check_refuses_its_own_write_and_no_other_tool(self) -> None:
+        # Hermes blocks every tool of every session for a minute after a hook that overran its limit.
+        import tools.skill_manager_tool as manager
+
+        self.profile.configure(self.settings, plugins={
+            "enabled": [PLUGIN_ID], "entries": {PLUGIN_ID: {"settings": self.settings}}, "hook_callback_timeout": 3,
+        })
+        walk, release = manager._iter_skill_dirs, threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_walk(root: Path):
+            release.wait(60)
+            return walk(root)
+
+        edit = {"operations": [self.edit("deploy-notes")]}
+        with mock.patch.object(manager, "_iter_skill_dirs", slow_walk):
+            refused = self.call_from("local", "skill_manage", edit)
+            other = self.call_from("discord", "read_file", {"path": str(self.profile.home / "config.yaml")})
+        self.assertIn("Nothing was written", refused)
+        self.assertIn("Original deploy body.", self.body("deploy-notes"))
+        self.assertIn("hook_callback_timeout", other)
+        release.set()
+        self.call_from("local", "skill_manage", edit)
+        self.assertIn("Changed deploy body.", self.body("deploy-notes"))
 
     def test_file_tools_reach_no_stable_skill(self) -> None:
         path = self.profile.home / "skills" / "coding-loop" / "SKILL.md"

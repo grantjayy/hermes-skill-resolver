@@ -1789,6 +1789,47 @@ def _skill_manage_targets(args: object) -> set[str]:
     return {name.strip().rstrip("/").rsplit("/", 1)[-1] for name in names if isinstance(name, str) and name.strip()}
 
 
+def _library_folders() -> list[Path]:
+    """Every skill folder ``skill_manage`` can write, from one walk of the library."""
+    from agent.skill_utils import get_all_skills_dirs
+    from tools.skill_manager_tool import _iter_skill_dirs
+
+    return [folder for root in get_all_skills_dirs() if root.is_dir() for folder in _iter_skill_dirs(root)]
+
+
+def _named_stable_skills(names: set[str], stable: frozenset[str]) -> set[str]:
+    """The *names* that reach a stable skill: by its folder, or by its displayed name where no folder
+    has that name, as ``skill_manage`` resolves them. One walk answers for the whole batch."""
+    protected = names & stable
+    if protected == names:
+        return protected
+    from tools.skill_manager_tool import _read_frontmatter_name
+
+    folders = _library_folders()
+    unknown = names - protected - {folder.name for folder in folders}
+    if unknown:
+        protected |= unknown & {
+            _read_frontmatter_name(folder / "SKILL.md") for folder in folders if folder.name in stable
+        }
+    return protected
+
+
+def _run_within[Result](seconds: float | None, work: Callable[[], Result]) -> Result:
+    """*work*'s result, or TimeoutError after *seconds* (None waits). The abandoned thread ends when
+    *work* does; the walks it does here only read."""
+    future: Future[Result] = Future()
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            future.set_result(context.run(work))
+        except BaseException as error:
+            future.set_exception(error)
+
+    threading.Thread(target=run, name="hermes-skill-resolver-guard", daemon=True).start()
+    return future.result(timeout=seconds)
+
+
 def _written_stable_skills(tool_name: str, args: object, task_id: str, stable: frozenset[str]) -> set[str]:
     """The stable skills whose folders one ``write_file`` or ``patch`` call writes into.
 
@@ -1809,12 +1850,8 @@ def _written_stable_skills(tool_name: str, args: object, task_id: str, stable: f
     named = stable.intersection(part for target in targets for part in target.parts)
     if not named:
         return set()
-    from agent.skill_utils import get_all_skills_dirs
-    from tools.skill_manager_tool import _iter_skill_dirs
-
     # Every copy counts: a profile's own copy must not leave the shared one open.
-    folders = [folder for root in get_all_skills_dirs() if root.is_dir()
-               for folder in _iter_skill_dirs(root) if folder.name in named]
+    folders = [folder for folder in _library_folders() if folder.name in named]
     return {folder.name for folder in folders if any(target.is_relative_to(os.path.realpath(folder)) for target in targets)}
 
 
@@ -1827,6 +1864,21 @@ def _register_stable_guard(ctx: PluginContext) -> None:
     ) -> dict[str, str] | None:
         if tool_name not in {"skill_manage", "write_file", "patch"}:
             return None
+        from hermes_cli.plugins import _resolve_hook_callback_timeout
+
+        # A hook that overruns this limit makes Hermes refuse every tool of every session for a
+        # minute. So the check ends first, with room to answer, and refuses only its own write.
+        # At 0 or less Hermes waits for the hook, and so does this.
+        limit = _resolve_hook_callback_timeout() * 2 / 3
+        try:
+            return _run_within(limit if limit > 0 else None, lambda: judge(tool_name, args, task_id))
+        except TimeoutError:
+            logger.warning("hermes-skill-resolver refused %s: its stable skill check took over %gs", tool_name, limit)
+            return {"action": "block", "message": (
+                f"Refusing {tool_name}: this machine is busy, and the check for protected skills did not finish in "
+                f"{limit:g} seconds. Nothing was written. Send the same call again.")}
+
+    def judge(tool_name: str, args: object, task_id: str) -> dict[str, str] | None:
         stable = _stable_skill_names(ctx)
         if not stable:
             return None
@@ -1842,10 +1894,7 @@ def _register_stable_guard(ctx: PluginContext) -> None:
                 return {"action": "block", "message": (
                     "Refusing background review skill write: no skill name could be read from the "
                     "arguments. Send operations as an array of objects, each with its own name.")}
-            from tools.skill_lock import is_locked_skill
-
-            # Also a skill whose folder is listed and whose displayed name differs.
-            protected = sorted(name for name in targets if is_locked_skill(name, stable))
+            protected = sorted(_named_stable_skills(targets, stable))
         else:
             protected = sorted(_written_stable_skills(tool_name, args, task_id, stable))
         if not protected:
