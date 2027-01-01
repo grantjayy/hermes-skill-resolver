@@ -16,6 +16,8 @@ No stored path contains the plugin ID, so a renamed install reuses everything an
 - `<Hermes home>/cache/skills/shared_vectors.sqlite`: the vectors that every profile under one Hermes home shares.
 - `cache/scratch/skill-recommendation-*`: the turn receipts.
 
+When plugins register skills, the names of the index and of the saved discovery end in `-plugins-<digest>`, a digest of the names of those skills. Processes of one profile can differ in them: on a busy machine a plugin can miss its load timeout, and a process that started before a plugin update lacks the skills that the update added. In one file, each process would remove the rows of the other at every refresh. A new set of plugin skills fills its index from the shared vectors, so it embeds nothing again. The files of a set that no process has any more stay until you delete them.
+
 `tests/test_resolver_settings.py` builds an index under the earlier ID, renames the install and checks that startup sends no embedding request.
 
 The number in a file name is the layout of the file (`_LAYOUT`). A process keeps the plugin version that it started with, so after an update two versions run side by side until the older processes end. A version with another layout leaves the files of the other alone, and going back to the version before finds its files as they were. Both use the shared vectors, so an update embeds nothing again. Once no process runs the version that wrote them, you can delete the `semantic_index` and `discovery` files that have no number or a lower one. Keep `shared_vectors.sqlite`.
@@ -66,7 +68,7 @@ Normally `skill_query` serves the snapshot that the background worker last publi
 
 `skill_query` discovers inline instead when `refresh.enabled` is false, when no snapshot exists yet, in a scheduled job's own process, or when the calling context has trusted project skill directories. The inline path checks the library and the index at query time and checks the metadata again after the provider calls. It reports `"fresh"`, or `"stale"` when the library changed during the query.
 
-A query with trusted project skill directories keeps its own discovery in memory for the four most recently used project scopes. It never writes the saved discovery. It uses its own index, named by a digest of the main checkout of the project root, so every worktree of one repository shares it.
+A query with trusted project skill directories keeps its own discovery in memory for the four most recently used project scopes. It never writes the saved discovery. It uses its own index, named by a digest of the main checkout of the project root, so every worktree of one repository shares it, apart from processes with other plugin skills.
 
 Snapshot answers drop skills that native eligibility disables in the caller's context. While the worker's latest discovery has failed, they return `"discovery_failed"` with that error.
 

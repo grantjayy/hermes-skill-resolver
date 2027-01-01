@@ -2617,6 +2617,51 @@ def test_project_skill_query_keeps_its_own_discovery_and_index(
     assert "project-proof" not in names(profile_index)
 
 
+def test_a_process_without_a_plugin_leaves_the_index_of_the_others_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a busy machine a plugin can miss its load timeout, and that process then lacks the plugin's
+    skills until it ends. Sharing one index, it removed their rows at each refresh, every other
+    process put them back, and either could find its own index changed before it had read it."""
+    from hermes_cli.plugins import PluginContext, PluginManifest, get_plugin_manager
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    _embeddings, _query, worker = _snapshot_library(home, monkeypatch)
+    namespace = tmp_path / "registered"
+    namespace.mkdir()
+    (namespace / "SKILL.md").write_text("---\nname: registered\ndescription: Namespaced notes\n---\nTELEMETRY.\n")
+    manager = get_plugin_manager()
+    plugin = PluginContext(PluginManifest(name="qualified"), manager)
+    plugin.register_skill("registered", namespace / "SKILL.md")
+
+    def stored() -> dict[str, tuple[set[str], int]]:
+        found = {}
+        for path in (home / "cache/skills").glob("semantic_index-*.sqlite"):
+            with sqlite3.connect(path) as connection:
+                names = {row[0] for row in connection.execute("SELECT name FROM document_embeddings")}
+            found[path.name] = (names, path.stat().st_mtime_ns)
+        return found
+
+    def discoveries() -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in (home / "cache/skills").glob("discovery-*.json")}
+
+    assert worker.tick() == "refreshed"
+    others = {name: state for name, state in stored().items() if "qualified:registered" in state[0]}
+    saved = discoveries()
+    assert len(others) == 1
+
+    manager.remove_plugin_skill("qualified:registered")  # as in the process where it did not load
+    assert worker.tick() in {"ready", "refreshed"}
+    assert _recommended(_turn("how is telemetry captured here")) == []
+    assert {name: stored()[name] for name in others} == others
+    assert {name: discoveries()[name] for name in saved} == saved
+
+    plugin.register_skill("registered", namespace / "SKILL.md")
+    assert worker.tick() == "ready"  # nothing to repair
+    assert "- qualified:registered (" in _turn("how is telemetry captured here")
+
+
 def test_worktrees_of_one_repo_share_its_project_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -426,14 +426,15 @@ def _read_discovery(path: Path) -> tuple[object, tuple[tuple, ...], tuple, tuple
         return None
 
 
-def _scope_suffix(project: Sequence[object]) -> str:
-    """File-name suffix for a project scope: "" for the profile-wide scope, else a digest of
-    *project*. A session inside a trusted project discovers more skills than the background
-    worker, so it keeps its own index instead of rewriting the profile index."""
-    if not project:
+def _scope_suffix(kind: str, scope: Collection[str]) -> str:
+    """File-name suffix for a scope that changes which skills there are: "" for an empty one, else a
+    digest of it. A session inside a trusted *project* discovers more skills than the background
+    worker. A process in which a plugin did not load, or loaded before an update gave it another
+    skill, has other *plugins* skills. In one file, each side would undo the other's rows."""
+    if not scope:
         return ""
-    digest = sha256("\n".join(map(str, project)).encode("utf-8")).hexdigest()[:16]
-    return f"-project-{digest}"
+    digest = sha256("\n".join(sorted(scope)).encode("utf-8")).hexdigest()[:16]
+    return f"-{kind}-{digest}"
 
 
 def _main_checkout(root: Path) -> Path:
@@ -452,21 +453,24 @@ def _main_checkout(root: Path) -> Path:
     return root
 
 
-def _index_path(home: Path, project: Sequence[object]) -> Path:
-    """The semantic index for *project*'s scope under *home* (the profile index when empty).
+def _index_path(home: Path, project: Sequence[str], candidates: Sequence[SkillCandidate]) -> Path:
+    """The semantic index for *candidates* in *project*'s scope under *home* (the profile's own scope
+    when empty).
 
     Every worktree of one repo shares that repo's index, keyed by the main checkout of the
     session's project root: a Kanban card gets a fresh worktree, and a per-worktree index would
     rebuild the whole library each time and leave one large file per card. The key ignores which
     skill directories a branch has or where they resolve. Rows are keyed by content identity, so
     worktrees with the same skills reuse them."""
-    if not project:
-        return home / f"cache/skills/semantic_index-v{_LAYOUT}.sqlite"
-    from agent.skill_utils import find_project_root
+    repo = project
+    if project:
+        from agent.skill_utils import find_project_root
 
-    root = find_project_root()
-    repo = [str(_main_checkout(root))] if root is not None else sorted(map(str, project))
-    return home / f"cache/skills/semantic_index-v{_LAYOUT}{_scope_suffix(repo)}.sqlite"
+        root = find_project_root()
+        repo = [str(_main_checkout(root))] if root is not None else project
+    plugins = [item.name for item in candidates if ":" in item.name]
+    scope = _scope_suffix("project", repo) + _scope_suffix("plugins", plugins)
+    return home / f"cache/skills/semantic_index-v{_LAYOUT}{scope}.sqlite"
 
 
 def _cached_discovery(project: tuple[str, ...]):
@@ -676,7 +680,8 @@ def _candidates() -> tuple[SkillCandidate, ...]:
         entry = _updated_between_edits(cached, roots) if cached is not None and cached[0] == key else None
         # A project scope keeps discovery in memory only: each Kanban card is a new process in a new
         # worktree, so a saved file would never be read again and would leave one per card.
-        path = home / f"cache/skills/discovery-v{_LAYOUT}.json"
+        plugins = _scope_suffix("plugins", [name for name, _path in key[2]])
+        path = home / f"cache/skills/discovery-v{_LAYOUT}{plugins}.json"
         state = _stat_key(str(path))
         if entry is None and not project and (cached is None or _SAVED_STATE.get(str(path)) != state):
             saved = _read_discovery(path)
@@ -2150,7 +2155,7 @@ def register(ctx: PluginContext) -> None:
         model, key = _setting(ctx, "semantic.model", "voyage-4-large"), _voyage_key()
         if not isinstance(model, str) or not model:
             raise ValueError("semantic.model must be a nonempty string")
-        index = _index_path(get_hermes_home(), _library_state()[0][1])
+        index = _index_path(get_hermes_home(), _library_state()[0][1], candidates)
 
         def retrieve_inline(queries: Sequence[str], client: httpx.Client) -> list[Scores]:
             return [
@@ -2262,7 +2267,6 @@ class _Refresher:
         self.ctx = ctx
         self.home = get_hermes_home()
         self.key = hermes_home_key(self.home)
-        self.path = _index_path(self.home, ())
         interval = _setting(ctx, "refresh.interval_seconds", 30) or 30
         if not isinstance(interval, (int, float, str)):
             raise TypeError(f"refresh.interval_seconds must be a number, not {type(interval).__name__}")
@@ -2310,7 +2314,7 @@ class _Refresher:
         try:
             candidates = _candidates()
             generation = warm_generation(
-                candidates, self.path, SemanticConfig(api_key="", model=self.model()),
+                candidates, _index_path(self.home, (), candidates), SemanticConfig(api_key="", model=self.model()),
                 still_current=lambda names: not self.stop.is_set() and _candidates_current(candidates, names),
             )
             if generation is not None:
@@ -2361,7 +2365,8 @@ class _Refresher:
         _DISCOVERY_ERRORS.pop(self.key, None)
         self.settle = 0.0
         model = self.model()
-        generation = current_generation(candidates, self.path, model)
+        path = _index_path(self.home, (), candidates)
+        generation = current_generation(candidates, path, model)
         if generation is not None:
             self.backoff = 0.0
             self.publish(candidates, generation)
@@ -2382,7 +2387,7 @@ class _Refresher:
 
         try:
             generation = refresh(
-                candidates, self.path, SemanticConfig(api_key=key, model=model),
+                candidates, path, SemanticConfig(api_key=key, model=model),
                 still_current=lambda names: not self.stop.is_set() and _candidates_current(candidates, names),
                 on_embedding_request=counted,
             )
