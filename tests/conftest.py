@@ -5,6 +5,27 @@ import os
 import sys
 from pathlib import Path
 
+# A failing test can print its environment, and pytest then writes it into the log. Only these names stay, so a key from
+# the shell that starts the suite cannot get there. This comes before Hermes is imported: it reads the environment too.
+_KEPT_NAMES = frozenset((
+    "PATH", "HOME", "TMPDIR", "LANG", "TERM", "TZ", "USER", "LOGNAME", "SHELL", "VIRTUAL_ENV", "CI", "GITHUB_ACTIONS",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "HERMES_AGENT_REPO", "HERMES_HOME",
+    "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONHASHSEED", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONUNBUFFERED", "PYTHONWARNINGS",
+    "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX",
+    "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_DEBUG_TEMPROOT", "PYTEST_VERSION",
+    "PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID",
+    # The host's conftest and runner hand these over.
+    "HERMES_SCRATCH_DIR", "HERMES_GATEWAY_LOCK_DIR", "HERMES_DISABLE_LAZY_INSTALLS", "HERMES_TEST_POOLED_REPORT",
+    "HERMES_TEST_SHUFFLE_SEED",
+    # Windows cannot start a process or find its folders without these.
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "USERNAME", "APPDATA",
+    "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+))
+for _name in list(os.environ):
+    if _name.upper() not in _KEPT_NAMES:
+        del os.environ[_name]
+
 # The host's scripts/run_tests.sh strips the environment and runs from its own
 # checkout, so the working directory is the host unless the variable survives.
 _requested_host = os.environ.get("HERMES_AGENT_REPO")
